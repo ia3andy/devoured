@@ -1,0 +1,211 @@
+<h1>Eleven small measurements on PostgreSQL 18: joins, casts, TOAST and types</h1>
+<p>Another sitting of small measurements. Two of them changed how I write queries. The rest mostly confirmed things I had only read.</p>
+<h2>Setup</h2>
+<p>PostgreSQL 18.6, built from source, default settings (work_mem 4MB, shared_buffers 128MB, 2 parallel workers per gather). The database collation is C. MacBook Air M5, 10 cores, 24 GB RAM, internal SSD. Same machine as my previous post.</p>
+<p>The main table has 2,000,000 rows. Query times are <code>EXPLAIN (ANALYZE, BUFFERS, TIMING OFF)</code> execution time, median of 5 runs after one warm-up run (3 runs for the slower ones). Buffers are from the top plan node. Sizes are decimal MB. Where I turned parallel workers off, I say so. The script and the raw results are linked at the bottom.</p>
+<h2>Joins that ask "is there a match"</h2>
+<p>200,000 customers and 2,000,000 orders, with an index on <code>orders.c_id</code>. 150,000 customers have orders. Parallel workers off.</p>
+<table>
+ <thead>
+  <tr>
+   <th>Query</th>
+   <th>Time</th>
+   <th>Buffers</th>
+  </tr>
+ </thead>
+ <tbody>
+  <tr>
+   <td><code>WHERE EXISTS (SELECT 1 FROM o ...)</code></td>
+   <td>60.6 ms</td>
+   <td>2,510</td>
+  </tr>
+  <tr>
+   <td><code>WHERE id IN (SELECT c_id FROM o)</code></td>
+   <td>60.2 ms</td>
+   <td>2,510</td>
+  </tr>
+  <tr>
+   <td><code>SELECT DISTINCT c.id FROM c JOIN o ...</code></td>
+   <td>305.9 ms</td>
+   <td>11,892</td>
+  </tr>
+ </tbody>
+</table>
+<p>EXISTS and IN became the same semi-join. The JOIN version built all 2M joined rows and then removed the duplicates.</p>
+<p>The other direction, the 50,000 customers with no orders:</p>
+<table>
+ <thead>
+  <tr>
+   <th>Query</th>
+   <th>Time</th>
+   <th>Plan</th>
+  </tr>
+ </thead>
+ <tbody>
+  <tr>
+   <td><code>NOT EXISTS (...)</code></td>
+   <td>61.5 ms</td>
+   <td>Merge Anti Join</td>
+  </tr>
+  <tr>
+   <td><code>LEFT JOIN o ... WHERE o.id IS NULL</code></td>
+   <td>213.7 ms</td>
+   <td>Hash Right Join, then a filter</td>
+  </tr>
+ </tbody>
+</table>
+<p>I expected the planner to turn the LEFT JOIN into an anti-join too. It didn't, with the IS NULL test on <code>o.id</code>. I didn't test the version that checks the join column <code>o.c_id</code> instead.</p>
+<h2>When an index stops being used</h2>
+<p>An index on <code>created_at</code>, one day of rows:</p>
+<table>
+ <thead>
+  <tr>
+   <th>Filter</th>
+   <th>Time</th>
+   <th>Buffers</th>
+  </tr>
+ </thead>
+ <tbody>
+  <tr>
+   <td><code>date(created_at AT TIME ZONE 'UTC') = '2026-03-01'</code></td>
+   <td>47.6 ms</td>
+   <td>24,692</td>
+  </tr>
+  <tr>
+   <td><code>created_at &gt;= '2026-03-01 00:00+00' AND created_at &lt; '2026-03-02 00:00+00'</code></td>
+   <td>0.34 ms</td>
+   <td>28</td>
+  </tr>
+ </tbody>
+</table>
+<p>The function version read the whole table. The index is on <code>created_at</code>, not on what the function returns.</p>
+<p>The same thing happens with a literal of the wrong type. <code>WHERE id = 1234567</code> on the bigint primary key took 0.036 ms. <code>WHERE id = 1234567.0</code> took 32.8 ms and a parallel sequential scan. The numeric literal makes PostgreSQL compare as numeric, so the column gets cast on every row and the bigint index can't help.</p>
+<h2>TOAST</h2>
+<p>20,000 rows, each with one text value of random hex. Values over roughly 2 kB get moved out of the row into the table's TOAST table.</p>
+<table>
+ <thead>
+  <tr>
+   <th>Value size</th>
+   <th>Main table</th>
+   <th>TOAST table</th>
+   <th><code>sum(id)</code></th>
+   <th><code>sum(length(body))</code></th>
+  </tr>
+ </thead>
+ <tbody>
+  <tr>
+   <td>1 kB</td>
+   <td>23.4 MB</td>
+   <td>0 MB</td>
+   <td>2.69 ms</td>
+   <td>16.9 ms</td>
+  </tr>
+  <tr>
+   <td>3 kB</td>
+   <td>1.0 MB</td>
+   <td>81.9 MB</td>
+   <td>0.59 ms</td>
+   <td>63.8 ms</td>
+  </tr>
+  <tr>
+   <td>10 kB</td>
+   <td>1.0 MB</td>
+   <td>245.8 MB</td>
+   <td>0.57 ms</td>
+   <td>208.9 ms</td>
+  </tr>
+ </tbody>
+</table>
+<p>Queries that don't touch the big column got faster once it moved out. The 1 kB values stayed inline, so even <code>sum(id)</code> had to read 23.4 MB.</p>
+<h2>Types</h2>
+<p>2,000,000 short codes like <code>code42</code>, stored three ways, parallel workers off:</p>
+<table>
+ <thead>
+  <tr>
+   <th>Type</th>
+   <th>Table</th>
+   <th><code>WHERE v = 'code42'</code></th>
+  </tr>
+ </thead>
+ <tbody>
+  <tr>
+   <td><code>char(20)</code></td>
+   <td>104.4 MB</td>
+   <td>49.4 ms</td>
+  </tr>
+  <tr>
+   <td><code>varchar(20)</code></td>
+   <td>87.0 MB</td>
+   <td>41.5 ms</td>
+  </tr>
+  <tr>
+   <td><code>text</code></td>
+   <td>87.0 MB</td>
+   <td>39.7 ms</td>
+  </tr>
+ </tbody>
+</table>
+<p><code>char(20)</code> pads every value with spaces to 20 characters and stores the padding. varchar and text came out the same.</p>
+<p>Timestamps stored as text instead (<code>'2026-03-01 00:00:10'</code>):</p>
+<table>
+ <thead>
+  <tr>
+   <th></th>
+   <th>timestamptz</th>
+   <th>text</th>
+  </tr>
+ </thead>
+ <tbody>
+  <tr>
+   <td>Bytes per value</td>
+   <td>8</td>
+   <td>20</td>
+  </tr>
+  <tr>
+   <td>Index</td>
+   <td>44.9 MB</td>
+   <td>81.2 MB</td>
+  </tr>
+  <tr>
+   <td>One week range</td>
+   <td>2.08 ms, 170 buffers</td>
+   <td>2.22 ms, 302 buffers</td>
+  </tr>
+ </tbody>
+</table>
+<p>The text range only works because this format sorts the same way as the dates, and the database collation is C.</p>
+<p><code>sum()</code> over 2M values, parallel workers off: numeric 98.5 ms, bigint 77.2 ms, double precision 80.2 ms.</p>
+<h2>Counting and estimating</h2>
+<p><code>count(*)</code> on the 2M rows took 21.4 ms. Reading <code>pg_class.reltuples</code> took 0.015 ms and said 2,000,000. After inserting 200,000 more rows without ANALYZE, reltuples still said 2,000,000, but <code>EXPLAIN SELECT * FROM t</code> estimated 2,151,385. The planner scales the stored density by the table's current size, so its guess moves even when reltuples doesn't.</p>
+<h2>The pgbench protocols</h2>
+<p>Single-row lookups by random primary key, one client, 10 seconds, median of 3:</p>
+<table>
+ <thead>
+  <tr>
+   <th><code>-M</code></th>
+   <th>Transactions per second</th>
+  </tr>
+ </thead>
+ <tbody>
+  <tr>
+   <td>simple</td>
+   <td>52,680</td>
+  </tr>
+  <tr>
+   <td>extended</td>
+   <td>47,337</td>
+  </tr>
+  <tr>
+   <td>prepared</td>
+   <td>69,168</td>
+  </tr>
+ </tbody>
+</table>
+<p>Extended without prepared statements was the slowest. It sends a parse step every time. Prepared parses and plans once.</p>
+<h2>OR against UNION</h2>
+<p>With an index on each of <code>a</code> and <code>b</code>, <code>WHERE a = 42 OR b = 7</code> took 2.24 ms. The planner combined both indexes with a BitmapOr. Rewriting it as a UNION of two queries took 2.62 ms and read the same 4,010 buffers. This one came out even.</p>
+<h2>Files</h2>
+<ul>
+ <li>run.py: every test above, in order. It also has three tests I left out: a LIKE prefix test that shows nothing on a C-collation database, and two composite-index tests whose data matched zero rows.</li>
+ <li>results.json: raw output, including each run</li>
+</ul>

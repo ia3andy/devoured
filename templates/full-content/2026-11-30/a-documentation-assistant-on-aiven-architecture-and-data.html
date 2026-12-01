@@ -1,0 +1,100 @@
+<ul>
+ <li>The whole platform runs on managed Aiven services plus four small programs: a fetcher, a chunk-and-embed worker, an API and an eval runner.</li>
+ <li>Kafka Connect does all the indexing. The JDBC sink writes vectors into pgvector through a generated column, and the OpenSearch sink needs its index created first.</li>
+ <li>Hybrid search improves relevance, and only a per-source quota settles which of two correct documents wins.</li>
+ <li>A semantic answer cache is unsafe: the question with the opposite answer measured closer (0.122) than the true paraphrase (0.145).</li>
+ <li>The small encoder is owned and runs on CPU. The large decoder is rented through the Aiven AI Gateway.</li>
+</ul>
+<p>In Part 0 we followed one question, "How do I add partitions to a Kafka topic?", through an encoder, two searches, a prompt and a decoder. That was the mechanics. Now we have to decide where each of those steps runs, and what happens to the data between them.</p>
+<p>I'll give you the conclusion first. The whole platform fits on managed Aiven services plus four small programs of ours. Before writing this article I tested the risky joints on real services, so wherever you read "this works", there is a test behind it. Wherever something is still a design choice waiting for a measurement, I say so.</p>
+<h2>What we are building</h2>
+<p>A support assistant that answers questions about running Apache Kafka®, PostgreSQL® and OpenSearch® on Aiven. It reads two kinds of documentation: Aiven's own docs, and the upstream docs of each open source project.</p>
+<p>Mixing the two is what makes the problem interesting. Ask "how do I change <code>max_connections</code> in PostgreSQL?" and the upstream manual tells you to edit <code>postgresql.conf</code> and restart. That is correct. On a managed service you have no access to that file, and the right answer is a setting in the service configuration. That is correct too. Both documents are right, and an assistant that picks the wrong one sends a user looking for a file that does not exist for them.</p>
+<p>Here are three of these pairs, the kind the assistant meets all day:</p>
+<table>
+ <thead>
+  <tr>
+   <th>Question</th>
+   <th>Upstream docs say</th>
+   <th>Aiven docs say</th>
+  </tr>
+ </thead>
+ <tbody>
+  <tr>
+   <td>Change a PostgreSQL setting</td>
+   <td>Edit <code>postgresql.conf</code> or run <code>ALTER SYSTEM</code></td>
+   <td>Set it in the service's advanced configuration</td>
+  </tr>
+  <tr>
+   <td>Add partitions to a Kafka topic</td>
+   <td>Run <code>kafka-topics.sh --alter</code> against a broker</td>
+   <td>Use the console, the API or Terraform</td>
+  </tr>
+  <tr>
+   <td>Get superuser rights in PostgreSQL</td>
+   <td>Connect as a superuser role</td>
+   <td><code>avnadmin</code> is an admin role without superuser</td>
+  </tr>
+ </tbody>
+</table>
+<p>So the design has one requirement that an ordinary RAG tutorial does not have. Every passage must carry where it comes from, and the system must use that when two passages disagree. I call the field <code>source_authority</code>, with two values: <code>platform</code> and <code>upstream</code>. You will see it in every schema below.</p>
+<h2>The architecture in one diagram</h2>
+<p>Read it as three paths.</p>
+<p><strong>Indexing, in batch.</strong> A fetcher clones the documentation repositories and publishes one event per page. A worker cuts each page into chunks, embeds them, and publishes the result. Kafka Connect then writes every chunk into PostgreSQL and into OpenSearch. Nothing here is urgent. If it runs an hour late, nobody notices.</p>
+<p><strong>Answering, online.</strong> A question arrives at the API. The API embeds it, searches both stores, merges the results, builds a prompt and calls a decoder through the Aiven AI Gateway. A user is waiting, so every millisecond counts here.</p>
+<p><strong>Observing, always.</strong> Each answer produces one trace event: the question, the passages used, the timings, the token counts. Those events land in ClickHouse®, and Grafana® reads them. A small job scores a sample of answers and publishes the scores to the same place.</p>
+<p>The two first paths never call each other. They only share the stores. That separation is the reason there is a Kafka cluster in the middle, and it is worth a few lines.</p>
+<h2>Service by service, and why not something simpler</h2>
+<p><strong>Apache Kafka, with Schema Registry.</strong> You could index without it: a script that reads the docs and writes straight into the database. It works on day one. Then you change the chunk size, or the embedding model, and you have to re-run everything from the Git clone. With the pages kept in a topic, re-indexing is a consumer reading from offset zero. The topic also gives every stage a contract. The fetcher does not know who reads its events, and the worker does not care who wrote them.</p>
+<p><strong>Our code on Aiven Runtime.</strong> Four programs, each one small:</p>
+<ul>
+ <li>the <strong>fetcher</strong>, a job that clones the doc repositories, converts each page to plain text, computes a hash of the content and records the licence;</li>
+ <li>the <strong>chunk-and-embed worker</strong>, which holds the encoder;</li>
+ <li>the <strong>API</strong>, which answers questions;</li>
+ <li>the <strong>eval runner</strong>, which scores answers after the fact.</li>
+</ul>
+<p><strong>Kafka Connect for indexing.</strong> This was my main doubt, so it was the first test. Can the managed JDBC sink write a vector into pgvector, with no custom code? Yes, with one trick that I show in the contracts section. Can the managed OpenSearch sink write into a <code>knn_vector</code> field? Yes, on one condition about ordering. The result is that we write no indexing code at all.</p>
+<p><strong>PostgreSQL with pgvector, and OpenSearch.</strong> Two stores for the same chunks, because they are good at different things. pgvector finds passages that mean the same thing as the question. OpenSearch finds passages that contain the same strings, such as <code>kafka-topics.sh</code> or an error code, which embeddings are poor at.</p>
+<p><strong>Valkey™.</strong> An exact-match cache for answers, and rate limiting. Nothing more, for a reason that has its own section below.</p>
+<p><strong>Aiven AI Gateway.</strong> The decoder is the one part we do not host. The gateway exposes an OpenAI-compatible chat completions endpoint, so the API talks to it with a standard client.</p>
+<p><strong>ClickHouse and Grafana.</strong> Trace events are append-only, wide, and queried by time range and aggregation. That is a columnar workload. Aiven for ClickHouse reads the topic through its Kafka integration and a materialised view, so again there is no consumer to write.</p>
+<h2>Two engines, four searches</h2>
+<p>When a question arrives, the API sends its words to OpenSearch and its vector to PostgreSQL. Each engine is asked twice: once filtered on <code>source_authority = platform</code>, once on <code>upstream</code>. That makes four small result lists.</p>
+<p>Then the API merges them with reciprocal rank fusion. The idea is simple. A passage earns <code>1 / (60 + rank)</code> for each list where it appears, and the scores are added. Only ranks are used, which avoids a real problem: a BM25 score of 14.2 and a cosine similarity of 0.88 have no common scale, and any formula mixing them is a guess.</p>
+<p>Last step, the quota. The API keeps the three best platform passages and the three best upstream passages. Those numbers are a starting point that Part 2 will tune.</p>
+<p>Why a quota, when fusion already ranks everything? Because I tried without. On a test corpus of twenty passages, a vector search for our running question returns three upstream passages first. They all talk about <code>kafka-topics.sh</code>. The Aiven passage that answers the question for an Aiven user is not in the top three. Adding keyword search and fusion did not change that: the platform passage stayed third. It only moved up when the search was filtered by source.</p>
+<h2>Two models, two different deals</h2>
+<p>The platform uses two models, and they are not handled the same way.</p>
+<p><strong>The encoder is ours.</strong> It is <code>BAAI/bge-small-en-v1.5</code>: 384 dimensions, about 130 MB, and it runs on CPU through ONNX. Aiven Runtime has no GPU today and this model does not need one. It sits in two places: inside the worker for indexing, and inside the API for questions.</p>
+<p><strong>The decoder is rented.</strong> Generation goes through the AI Gateway. We send a prompt and receive tokens. No weights to store, no GPU to find, and changing model is a configuration value.</p>
+<h2>The cache, and the trap I walked into</h2>
+<p>My first plan was a semantic cache. Embed the incoming question, look for a similar one already answered, and return that answer without paying for a generation. Valkey 9 has vector search, so the feature was right there. I tested it.</p>
+<p>With "How do I add partitions to a Kafka topic?" in the cache, I sent three new questions. "How can I increase the number of partitions of an existing topic?" is a true paraphrase. Its distance to the cached question is 0.145. "How do I remove partitions from a Kafka topic?" comes back at 0.122. Closer than the paraphrase. And the answer is the opposite: Kafka cannot reduce the partition count of a topic. A cache hit here tells the user how to do something impossible.</p>
+<p>No value separates them, because an embedding measures what a sentence is about, and "add" versus "remove" is one word in a sentence that is otherwise identical.</p>
+<p>So Valkey keeps a plain cache. The key is the normalised question plus the version of the model and of the corpus, so a re-indexing empties it naturally. Fewer hits, and none of them wrong.</p>
+<h2>Data contracts</h2>
+<p>Four topics carry everything:</p>
+<ul>
+ <li><code>documents.raw</code>: one documentation page, as text (fetcher).</li>
+ <li><code>chunks.embedded</code>: one chunk with its vector (worker).</li>
+ <li><code>inference.results</code>: one answered question (API).</li>
+ <li><code>eval.scores</code>: one scored answer (eval runner).</li>
+</ul>
+<p><strong>The PostgreSQL table.</strong> The JDBC sink knows integers and strings. It does not know the <code>vector</code> type. Rather than fight the connector, let the database do the conversion with a generated column:</p>
+<pre><code>CREATE TABLE chunks (
+  chunk_id         text PRIMARY KEY,
+  ...
+  embedding_txt    text NOT NULL,
+  embedding        vector(384)
+    GENERATED ALWAYS AS (embedding_txt::vector(384)) STORED
+);</code></pre>
+<p><strong>The OpenSearch index.</strong> One rule: create the index before the connector. If the connector creates it, the mapping is guessed, and the embedding becomes an ordinary array of floats that no k-NN query can use.</p>
+<h2>What I ruled out</h2>
+<p><strong>A semantic answer cache.</strong> Measured, and unsafe. See above.</p>
+<p><strong>Fine-tuning the decoder.</strong> The assistant needs facts that change with every release of the docs. Retrieval updates in minutes when a page changes.</p>
+<p><strong>A language router in front of the encoder.</strong> The corpus is in English and so is the series. If the traces show a real share of other languages, the fix is a multilingual encoder and a re-index, which the topics make cheap.</p>
+<p><strong>Running everything inside OpenSearch.</strong> It is a valid design and maybe the right one for you. It stays in the series as the baseline to beat.</p>
+<p><strong>Asynchronous generation through a topic.</strong> With a hosted endpoint that streams tokens, the API calls it directly. Kafka stays for what happens before and after the answer.</p>
+<h2>On to Part 2</h2>
+<p>The design is on paper and its risky joints are tested. What is missing is everything you only learn by running it: how many chunks per second the encoder processes on a small Runtime plan, how long a question takes at each step, whether three plus three is the right quota, and whether two engines beat one.</p>
+<p>Part 2 deploys the whole thing, step by step, and puts a number next to each of those questions.</p>

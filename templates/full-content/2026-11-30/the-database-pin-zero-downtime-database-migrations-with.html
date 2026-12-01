@@ -1,0 +1,81 @@
+<h1>The Database Pin: Zero-Downtime Database Migrations with Strong Read-After-Write Consistency</h1>
+<p>LinkedIn's Business Platform (LBP) runs the payments, quoting, billing, contracts, and ordering systems behind every transaction on LinkedIn, from Premium subscription renewal to an enterprise customer's invoice. As part of a company-wide effort to replace Oracle with MySQL, the open-source database that many of LinkedIn’s critical services already run on, we had to migrate these systems while customers were actively using them.</p>
+<p>We had three non-negotiable requirements for this migration:</p>
+<ul>
+ <li>Zero data loss</li>
+ <li>Full transactional correctness</li>
+ <li>No downtime during the cutover</li>
+</ul>
+<p>In financial systems, even a few minutes of blocked writes, or a single read that returns a stale balance, can charge a customer twice or leave an order stuck in the wrong state. And because the migration spanned many tables, multiple data centers, and a wide range of use cases, we needed one strategy we could apply safely everywhere.</p>
+<p>Existing playbooks for this kind of migration required either a maintenance window, some risked serving stale or conflicting data mid-migration, and some added operational complexity that didn't scale to LBP's size. This post describes what we built instead: the Database Pin, a small, self-expiring routing record that lets us move live, financial-critical data with zero downtime, no lost writes, no stale reads, and no customer-facing incidents. The approach isn't specific to Oracle and MySQL and generalizes to any live migration between two replicated systems, a problem every growing engineering organization eventually runs into.</p>
+<h2>Why existing migration solutions don’t solve the problem</h2>
+<p>We evaluated the standard techniques used across the industry for migrating a live database, and each had certain limitations:</p>
+<ul>
+ <li><strong>Application-level dual writes: </strong>Write to both databases on every operation. There's no atomic transaction across two databases, so a partial failure can leave them silently diverging. Mitigations exist (outbox pattern, sagas, 2PC, reconciliation jobs), but each adds latency, covers only one side, or catches the divergence after the fact. None gives us atomicity and low latency together.</li>
+ <li><strong>Change Data Capture (CDC)-based replication with shadow reads: </strong>Replicate changes asynchronously (e.g., Oracle GoldenGate) and validate reads against the target. Replication lag, seconds normally, minutes under load, can make a read miss a recent write. Pausing traffic until it catches up avoids that, but then the downtime scales with the lag, which live payments and billing can't tolerate.</li>
+ <li><strong>Distributed locking on primary keys: </strong>Hold a lock per write until replication catches up. Under the write concurrency financial systems see, lock timeouts start looking like outages.</li>
+ <li><strong>Write blocking per cohort: </strong>Freeze writes for a slice of customers during their migration window. Still downtime, just scoped smaller, which isn't acceptable for payments and billing.</li>
+ <li><strong>Dual reads with conflict resolution: </strong>Assumes data already lands in both stores via dual writes or CDC. Reads both, compares, and resolves disagreements with a rule like last-write-wins, which can silently pick the wrong side under concurrent writes. It only catches the problem after a read has already seen it, and doubles read latency.</li>
+</ul>
+<p>Each of these is proven and well understood. None was built for zero downtime, zero data loss, and strong read-after-write consistency, together, under live traffic, across data centers. That gap is what the Database Pin was built to close.</p>
+<h2>The Database Pin - architecture and algorithm</h2>
+<h3>LinkedIn's multi-data center setup and Entity Routing Service</h3>
+<p>Like most services at LinkedIn's scale, the systems behind payments, billing, and ordering run out of multiple data centers at once, for redundancy and to keep traffic close to where it originates. LinkedIn's internal routing layer for enterprise and financial systems, the Entity Routing Service (ERS), keeps this consistent, commonly called "sticky routing":</p>
+<ul>
+ <li><strong>Normal operation: </strong>ERS ensures all reads and writes for a given entity land in the same data center for a period of time, rather than bouncing unpredictably.</li>
+ <li><strong>Failover and entity pinning: </strong>An entity with recent write activity stays pinned at its current data center until replication has caught up for that entity specifically. Only then does ERS shift its traffic to the new data center, so an entity's writes will never show up in a data center that isn't caught up yet.</li>
+</ul>
+<p>ERS predates this migration and has used this pinning pattern for over a decade. The Database Pin mechanism builds on that same idea rather than replacing it, extending it from data-center failover to feature-ramp-based database migration, as we'll see later.</p>
+<h3>What is a Database Pin?</h3>
+<p>The Database Pin is a small, short-lived key-value record that says, in effect, "this entity's source of truth is temporarily this database within a given data center."</p>
+<ul>
+ <li><strong>Storage: </strong>It needs a low latency, persistent key value store to live in, such as Couchbase, Redis, or DynamoDB.</li>
+ <li><strong>TTL: </strong>A key-value store with native Time-To-Live (TTL) support, like Couchbase, which we use for exactly this reason, is preferable, since it lets an expired Database Pin disappear on its own.</li>
+ <li><strong>Scope: </strong>At LinkedIn, since ERS already keeps an entity's traffic in one data center, including during failover, we scope the Database Pin to a single data center.</li>
+</ul>
+<p>This is the structure of the Database Pin:</p>
+<ul>
+ <li><strong>key: \{migration_id}::\{entity_urn}: </strong>Uniquely identifies the Database Pin for one entity within one migration.</li>
+ <li><strong>ttl: </strong>How long the Database Pin lives before it expires, refreshed on every write.</li>
+ <li><strong>value: </strong>Which database currently owns the entity, plus whatever audit metadata you find useful.</li>
+</ul>
+<h3>System architecture</h3>
+<p>With the Database Pin defined, here's how it sits alongside everything else in the request path. Four pieces do the work:</p>
+<ul>
+ <li><strong>The application: </strong>Issues reads and writes for a given entity, and connects directly to whichever database it's told to use.</li>
+ <li><strong>A Database Pin routing library: </strong>Called by the application before each request, that resolves which database to use.</li>
+ <li><strong>The Database Pin store: </strong>Holds the short-lived Database Pins described above.</li>
+ <li><strong>A migration feature flag: </strong>A simple ramp (0-100%) that says which database an entity should use, and which moves gradually over the course of the migration.</li>
+</ul>
+<h2>The routing decision</h2>
+<p>Every read or write for an entity resolves its source-of-truth database through one function:</p>
+<ul>
+ <li><strong>Pin precedence and self-healing: </strong>An unexpired Database Pin always wins over the migration feature flag, and refreshes on every write. Once writes stop and the TTL lapses, the Database Pin expires and the entity falls back to the current ramp, which is what makes the mechanism self-healing.</li>
+ <li><strong>Strict versus lenient enforcement: </strong>In strict mode, a Database Pin must be successfully persisted to the pin store prior to executing the write against the database. If the pin store write fails or is unavailable, the database write is rejected to guarantee consistency.</li>
+</ul>
+<h2>Migration Process</h2>
+<ol>
+ <li><strong>Bootstrap database: </strong>The new database is bootstrapped with a snapshot of the source database and bidirectional replication between the source and target is enabled.</li>
+ <li><strong>Enable the Database Pin: </strong>Bring the Database Pin routing library and Database Pin store online.</li>
+ <li><strong>Shadow reads, write testing and validate: </strong>Compare the source database's reads against asynchronous shadow reads from the target database, checking for no mismatches on unpinned entities, correct SQL translation, and acceptable latency against the new database.</li>
+ <li><strong>Ramp gradually: </strong>Ramp the Migration Feature Flag in small steps.</li>
+ <li><strong>Observe metrics: </strong>Application metrics, replication lag, read and write latency, the Database Pin Store fallback rate, and shadow-read mismatches are monitored at each ramp step.</li>
+</ol>
+<h2>Migration Rollback</h2>
+<p>If metrics look wrong partway, the migration feature flag can be ramped back down. In a rollback scenario the entities behave differently based on if they’re pinned or not:</p>
+<ul>
+ <li><strong>Pinned entities:</strong> Entities that have already moved and are actively pinned to the new database stay there until their Database Pin expires.</li>
+ <li><strong>Unpinned entities:</strong> Everything else falls straight back to resolving against the old database, no different than before the migration started.</li>
+</ul>
+<h2>Database Pin store failure modes</h2>
+<p>The Database Pin Store itself can also become unavailable. On lookup failure, the routing library can either "fail closed" (block traffic) or "fail open" (treat it as "no pin found" and fall back to the migration feature flag). We default to fail open, since the exposure is much smaller than alternative approaches; the databases are still the same replicated dataset, so a failure risks a stale read, not a lost or corrupted write.</p>
+<h2>Where this pattern fits best</h2>
+<p>This pattern fits best when the following conditions are true:</p>
+<ul>
+ <li><strong>A stable, routable identifier per entity:</strong> The Database Pin is keyed on the same identifier you'd use for sticky routing.</li>
+ <li><strong>Reliable Database Pin visibility across data centers:</strong> Requests need to reliably reach the same Database Pin state.</li>
+ <li><strong>Tolerance for a small write-path cost and a new dependency:</strong> Every write incurs a pin write before it.</li>
+ <li><strong>A boundable replication-lag SLO:</strong> Needed to calibrate the TTL against.</li>
+</ul>
+<h2>Conclusion</h2>
+<p>The Database Pin mechanism lets us move financial transactions off Oracle to MySQL without a maintenance window, without a reconciliation job, and without asking any of those systems to tolerate stale reads. It shows that strong consistency during a live database migration doesn't require downtime, distributed transactions, or complex coordination and a simple, self-expiring, per-entity mechanism layered on top of a feature-flag rollout is enough.</p>

@@ -1,0 +1,151 @@
+<h1>A lightweight drop-in replacement for your Postgres read replica.</h1>
+<p>Same SQL, same answers. <strong>But extremely fast for analytical queries.</strong></p>
+<p>One query over 10 million rows: the Postgres primary took 15.7 seconds, Mason as its read replica took 0.193 seconds, and both returned the same answer to the same SQL: 81 times faster.</p>
+<pre><code>SELECT response_code, count(*)
+FROM requests
+GROUP BY response_code</code></pre>
+<table>
+ <thead>
+  <tr>
+   <th>response_code</th>
+   <th>count</th>
+  </tr>
+ </thead>
+ <tbody>
+  <tr>
+   <td>200</td>
+   <td>7,412,604</td>
+  </tr>
+  <tr>
+   <td>304</td>
+   <td>1,502,931</td>
+  </tr>
+  <tr>
+   <td>404</td>
+   <td>846,118</td>
+  </tr>
+  <tr>
+   <td>500</td>
+   <td>238,347</td>
+  </tr>
+ </tbody>
+</table>
+<h2>Why Mason</h2>
+<ul>
+ <li><strong>Lightweight:</strong> Mason is a single Node.js process you can run anywhere. It keeps all its config and your synced data locally in the folder you run it in.</li>
+ <li><strong>Fast:</strong> Mason syncs your Postgres data into DuckDB's columnar engine, and rewrites your Postgres queries on the fly into the form DuckDB runs fastest.</li>
+ <li><strong>Postgres:</strong> Mason is built from the ground up to match Postgres's syntax and behavior (not DuckDB's), so you can point your existing Postgres queries at it with confidence.</li>
+ <li><strong>Read replica:</strong> You choose which tables and columns to sync from your Postgres database, and how each stays in sync: on demand, by polling or by logical replication.</li>
+ <li><strong>Built for AI agents:</strong> Add a user per agent, with role-based access control (RBAC) that limits the tables, columns and rows each one can read. Every query is logged with who ran it, the SQL they sent, how long it took and, if it was refused, how to fix it. Mason also has MCP support built in.</li>
+</ul>
+<h2>Try it out in minutes, run it anywhere</h2>
+<pre><code>$ npm i -g @mason-data/cli
+$ cd my-app
+
+# tell Mason which Postgres database to sync from
+$ mason init 'postgres://me:secret@db.example.com:5432/my_db'
+
+# choose the tables to sync
+$ mason add orders customers
+
+# start Mason locally and wait for the first sync to finish
+$ mason start &amp;&amp; mason wait
+
+# get a connection URL for your favorite Postgres client
+$ mason user add me
+
+# get results fast
+$ psql "postgres://me:&lt;password&gt;@localhost:5433/mason" -c "SELECT country, sum(amount) FROM orders JOIN customers ON customers.id = customer_id GROUP BY country"
+
+# or give it to your coding agent
+$ claude mcp add mason --env MASON_URL="postgres://me:&lt;password&gt;@localhost:5433/mason" -- mason mcp
+
+# done? stop Mason and delete its synced copy of your data
+$ mason stop &amp;&amp; mason destroy</code></pre>
+<h2>Where Mason is fast, and where it isn't</h2>
+<h3>Fast</h3>
+<p>Queries that read lots of rows, like counts, sums and group-bys over big tables. The kind dashboards, reports and AI agents run.</p>
+<h3>Not fast</h3>
+<p>Queries that fetch a few rows and many columns, like looking up one order by its ID. Mason is fastest when you're querying a lot of rows across a few columns.</p>
+<table>
+ <thead>
+  <tr>
+   <th>Query</th>
+   <th>Postgres (s)</th>
+   <th>Mason (s)</th>
+   <th>Mason is</th>
+  </tr>
+ </thead>
+ <tbody>
+  <tr>
+   <td>Count by status SQL10M rows, 10 clients</td>
+   <td>21.721</td>
+   <td>0.2595</td>
+   <td>84× faster</td>
+  </tr>
+  <tr>
+   <td>Count by status, 100M rows, 1 client</td>
+   <td>216.068</td>
+   <td>0.4624</td>
+   <td>467× faster</td>
+  </tr>
+  <tr>
+   <td>
+    <pre><code>SELECT status, count(*)
+FROM orders
+GROUP BY status
+ORDER BY status</code></pre></td>
+  </tr>
+  <tr>
+   <td>Revenue by month (a join) SQL10M rows, 10 clients</td>
+   <td>43.909</td>
+   <td>2.758</td>
+   <td>16× faster</td>
+  </tr>
+  <tr>
+   <td>Revenue by month (a join), 100M rows, 1 client</td>
+   <td>335.059</td>
+   <td>6.685</td>
+   <td>50× faster</td>
+  </tr>
+  <tr>
+   <td>
+    <pre><code>SELECT date_trunc('month', o.created_at) AS month,
+       date_trunc('year', c.created_at) AS signup_year,
+       sum(o.amount) AS revenue
+FROM orders o
+JOIN customers c ON c.id = o.customer_id
+GROUP BY 1, 2
+ORDER BY 1, 2</code></pre></td>
+  </tr>
+  <tr>
+   <td>Lookup by primary key SQL10M rows, 10 clients</td>
+   <td>0.0388</td>
+   <td>0.2341</td>
+   <td>6.0× slower</td>
+  </tr>
+  <tr>
+   <td>Lookup by primary key, 100M rows, 1 client</td>
+   <td>0.0366</td>
+   <td>0.1013</td>
+   <td>2.8× slower</td>
+  </tr>
+  <tr>
+   <td>
+    <pre><code>SELECT *
+FROM orders
+WHERE id = '7c9e6679-7425-40de-944b-e07fc1f90ae7'</code></pre></td>
+  </tr>
+ </tbody>
+</table>
+<p>From a cold start: each engine restarted and the page cache dropped before every run. 1 or 10 clients send the query at the same moment, and the time is until every client has its answer, the median of 3 runs. Actual results will vary, depending on the size and distribution of your data.</p>
+<h2>Features</h2>
+<ul>
+ <li><strong>Role-based access control:</strong> Mason gives each tool, AI agent or customer its own login, and its role decides which tables and columns it can read. You can add, disable or remove a user at any time, and the change takes effect immediately.</li>
+ <li><strong>Row-level security:</strong> You can limit each user to its own rows, such as the rows for one customer. Mason applies the same limit to related tables by following their foreign keys.</li>
+ <li><strong>Generated tables:</strong> These are like materialized views, but Mason keeps them up to date for you. They put no extra load on your database.</li>
+ <li><strong>MCP:</strong> Mason has its own MCP server, so AI agents like Claude Code and ChatGPT can look at your tables and run queries. Each agent can only see what its role allows.</li>
+ <li><strong>Monitoring:</strong> Mason works with the monitoring tools you already use. Prometheus and Grafana can read its metrics at <code>/metrics</code>, and uptime checks, Kubernetes and ECS can check its health at <code>/healthz</code>. It writes its logs to stdout, so Datadog or CloudWatch can collect them. You can also look back at every query, every sync event and how busy Mason has been, with <code>mason logs</code> and <code>mason usage</code>.</li>
+ <li><strong>IP allowlists and TLS:</strong> You can limit each user to the IP addresses it connects from. Mason can also encrypt every connection, with your own certificate or with one it makes for you.</li>
+ <li><strong>Web UI:</strong> Run <code>mason ui</code> to open a web page where you can add tables and users. The page also shows you queries, usage and sync events as they happen.</li>
+</ul>
