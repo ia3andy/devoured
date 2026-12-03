@@ -1,0 +1,211 @@
+<h1>RightNow Mini</h1>
+<p>RightNow Mini runs Inkling 2 Mini 2.83 times faster on one GPU. Its deep mode fixes 92 of 100 SWE-bench Verified coding tasks, where a single attempt fixes 75. The weights are the original ones.</p>
+<p>We took the open model from Thinking Machines Lab and worked on everything around it. The engine serves it at 729 tokens per second on one stream, where the plain engine gives 257. Deep mode runs a coding task up to 32 times and keeps the patch that the runs agree on. Everything is in this repository under Apache-2.0, including the scripts and the raw results behind each number.</p>
+<p>Built on Inkling 2 Mini by Thinking Machines Lab. Measured on 2026-12-01.</p>
+<h2>How it compares with Inkling 2 Mini</h2>
+<p>Both columns use the same weights on the same GPU. The left column is the stock setup that the model's own card describes. The right column is this repository.</p>
+<table>
+ <thead>
+  <tr>
+   <th></th>
+   <th>Inkling 2 Mini</th>
+   <th>RightNow Mini</th>
+   <th>Difference</th>
+  </tr>
+ </thead>
+ <tbody>
+  <tr>
+   <td>Tokens per second, one stream</td>
+   <td>257.7</td>
+   <td><strong>729.6</strong></td>
+   <td>2.83 times faster</td>
+  </tr>
+  <tr>
+   <td>Tokens per second, 64 streams together</td>
+   <td>6,579</td>
+   <td><strong>10,323</strong></td>
+   <td>1.56 times more</td>
+  </tr>
+  <tr>
+   <td>Coding tasks fixed out of 100, one attempt</td>
+   <td>75</td>
+   <td>75</td>
+   <td>The same</td>
+  </tr>
+  <tr>
+   <td>Coding tasks fixed out of 100, deep mode with 8 attempts</td>
+   <td>no deep mode</td>
+   <td><strong>90</strong></td>
+   <td>15 more tasks</td>
+  </tr>
+  <tr>
+   <td>Coding tasks fixed out of 100, deep mode with 32 attempts</td>
+   <td>no deep mode</td>
+   <td><strong>92</strong></td>
+   <td>17 more tasks</td>
+  </tr>
+  <tr>
+   <td>Model weights</td>
+   <td>20.19 GB</td>
+   <td>the same file</td>
+   <td>Unchanged</td>
+  </tr>
+ </tbody>
+</table>
+<p>One attempt scores the same on both sides because the model is the same. We measured it at temperature 0.8 on the RightNow Mini engine. The gain in speed comes from the engine, and the gain in coding comes from deep mode.</p>
+<h2>What RightNow Mini is</h2>
+<p>RightNow Mini is Inkling 2 Mini, set up to do coding work fast on a single GPU. It has two parts.</p>
+<p>The engine is one script. It starts an OpenAI-compatible server that drafts several tokens ahead with a small helper model, and Inkling 2 Mini checks every drafted token before it is sent. That is where the speed comes from.</p>
+<p>Deep mode is a way to use the model. You run your coding agent on a task several times and keep the patch that most runs agree on. It needs no test suite and no second model.</p>
+<p>The weights are the original Inkling 2 Mini weights, and you download them from the Thinking Machines repository. We also tested a fine-tuned copy and two smaller copies of the model. None of them beat the original, so the original is what RightNow Mini runs. Those results are in <code>results/train.md</code> and <code>results/size.md</code>.</p>
+<h2>Speed</h2>
+<p>We measured each engine line on one GPU with the same 64 coding prompts, 512 new tokens per prompt and greedy decoding. The server counts the tokens. The full table is in <code>results/speed.md</code>.</p>
+<table>
+ <thead>
+  <tr>
+   <th>Engine line</th>
+   <th>One stream, tokens per second</th>
+   <th>64 streams, tokens per second in total</th>
+  </tr>
+ </thead>
+ <tbody>
+  <tr>
+   <td>vLLM without drafting</td>
+   <td>257.7</td>
+   <td>6,579</td>
+  </tr>
+  <tr>
+   <td>SGLang without drafting</td>
+   <td>224.9</td>
+   <td>4,983</td>
+  </tr>
+  <tr>
+   <td>SGLang with the model's own draft head</td>
+   <td>422.5</td>
+   <td>5,888</td>
+  </tr>
+  <tr>
+   <td>vLLM with the model's own draft head</td>
+   <td>548.0</td>
+   <td>8,437</td>
+  </tr>
+  <tr>
+   <td><strong>RightNow Mini engine</strong></td>
+   <td><strong>729.6</strong></td>
+   <td><strong>10,323</strong></td>
+  </tr>
+ </tbody>
+</table>
+<p>The RightNow Mini engine is vLLM with speculative decoding. A small draft model, Inkling 2 Mini DFlash2 by incoai, proposes the next few tokens, and Inkling 2 Mini accepts or rejects each one. The script <code>engine/build_drafter.py</code> prepares that draft model for vLLM in three steps. It gives the draft model the normalized embeddings of Inkling 2 Mini, it sets the list of layers that the draft model reads, and it switches off the draft model's logit cap. Nothing is trained.</p>
+<p>Drafting changes the exact wording. Inkling 2 Mini still chooses every token, but when two tokens are almost tied, the choice can depend on which tokens are checked in the same step. On 200 test prompts, 6 came out token for token the same as without drafting, and vLLM's own draft-head recipe gives the same 6 of 200. If you need the exact text of the plain engine, start the server with <code>DRAFT=0</code>. The first token also arrives 5.8 milliseconds later, at 47.8 milliseconds where the plain engine takes 42.0.</p>
+<h2>Coding</h2>
+<p>We used 100 tasks from SWE-bench Verified, drawn once at random and listed in <code>eval/subset.json</code>. The agent is mini-swe-agent 2.4.6, which gives the model one tool, a bash shell. The benchmark's own tests decide whether a task is fixed.</p>
+<table>
+ <thead>
+  <tr>
+   <th>Setup</th>
+   <th>Attempts per task</th>
+   <th>Tasks fixed out of 100</th>
+  </tr>
+ </thead>
+ <tbody>
+  <tr>
+   <td>One attempt</td>
+   <td>1</td>
+   <td>75, the median of 32 runs that range from 70 to 83</td>
+  </tr>
+  <tr>
+   <td>Deep mode</td>
+   <td>2</td>
+   <td>81</td>
+  </tr>
+  <tr>
+   <td></td>
+   <td>4</td>
+   <td>86</td>
+  </tr>
+  <tr>
+   <td></td>
+   <td>8</td>
+   <td>90</td>
+  </tr>
+  <tr>
+   <td></td>
+   <td>16</td>
+   <td>90</td>
+  </tr>
+  <tr>
+   <td></td>
+   <td>32</td>
+   <td><strong>92</strong></td>
+  </tr>
+  <tr>
+   <td>Opus 5.5, for reference</td>
+   <td>1</td>
+   <td>94</td>
+  </tr>
+ </tbody>
+</table>
+<p>Deep mode works like this. The agent attempts the task several times at temperature 0.8. If more than half of the attempts produce the same patch, that patch is the answer. Otherwise the answer is the patch that the most attempts share, and a tie goes to the shorter patch. Deep mode never sees the benchmark's tests. The code is <code>deep/select.py</code>.</p>
+<p>With 32 attempts, RightNow Mini comes within 2 tasks of Opus 5.5, which fixed 94 of the same 100 tasks in one attempt. We ran Opus 5.5 once, through OpenRouter, with the same agent.</p>
+<p>There is more to gain. Among the 32 attempts, at least one is correct for 97 of the 100 tasks, and picking by agreement finds 92 of them.</p>
+<p>Counting agreement beat the more elaborate ways of picking that we tried. Asking the model to read the candidate patches and vote fixed 79, 84, 85 and 86 tasks with 2, 4, 8 and 16 attempts. Giving the model a full review session with tools fixed 88 tasks with 8 attempts, where agreement fixed 90.</p>
+<p>Deep mode costs as many times the compute as it makes attempts. With a GPU to itself, 8 attempts at one task took between 1.1 and 8.4 minutes, and 4.9 minutes at the median.</p>
+<p>Use temperature 0.8 for agent work. With greedy decoding the model often repeats one command until it runs out of steps, and it fixed 56, 51 and 45 tasks in 3 greedy runs.</p>
+<h2>Run it</h2>
+<p>You need one GPU, Docker and the Hugging Face CLI.</p>
+<pre><code>hf download thinkingmachines/Inkling-2-Mini --local-dir model
+hf download incoai/Inkling-2-Mini-DFlash2 --local-dir drafter
+hf download RightNowAI/RightNow-Mini --local-dir rightnow-mini
+
+MODEL_DIR=$PWD/model DRAFTER_DIR=$PWD/drafter bash rightnow-mini/engine/serve.sh
+</code></pre>
+<p>The first start prepares the draft model, and later starts reuse it.</p>
+<p>To use deep mode, run your agent several times against that server and then pick one answer:</p>
+<pre><code>python rightnow-mini/deep/select.py --attempts attempts --n 8 --mode agree --url http://127.0.0.1:8000 --model rightnow-mini --out chosen
+</code></pre>
+<p>The file <code>deep/server.py</code> offers the same idea for a single chat request, under the model id <code>rightnow-mini-deep</code>. It has a test in <code>tests/test_deep.py</code>, and we have not scored it on a benchmark.</p>
+<h2>What is in this repository</h2>
+<table>
+ <thead>
+  <tr>
+   <th>Path</th>
+   <th>What it holds</th>
+  </tr>
+ </thead>
+ <tbody>
+  <tr>
+   <td><code>engine/</code></td>
+   <td>The script that serves the model with an OpenAI-compatible API</td>
+  </tr>
+  <tr>
+   <td><code>deep/</code></td>
+   <td>Deep mode: several attempts, then one answer</td>
+  </tr>
+  <tr>
+   <td><code>demo/</code></td>
+   <td>A page that runs one coding task on two models side by side, with live speed and a clock</td>
+  </tr>
+  <tr>
+   <td><code>eval/</code>, <code>train/</code>, <code>tools/</code></td>
+   <td>The scripts behind every number on this page</td>
+  </tr>
+  <tr>
+   <td><code>results/</code></td>
+   <td>Five result files, and the raw data behind them in <code>results/data.zip</code></td>
+  </tr>
+  <tr>
+   <td><code>assets/</code></td>
+   <td>The pictures on this page</td>
+  </tr>
+ </tbody>
+</table>
+<h2>What to keep in mind</h2>
+<p>We measured everything in one day, on one machine, with 100 tasks. Every speed on this page comes from the same single GPU, so a different GPU will give different speeds. A different task set or a different agent will give different scores.</p>
+<p>Deep mode costs as many times the compute as it makes attempts. It picks the answer that most attempts agree on, so when most attempts make the same mistake, it returns that mistake.</p>
+<p>The limits of Inkling 2 Mini apply here as well, and so does its Model Acceptable Use Policy.</p>
+<h2>Licence and credit</h2>
+<p>RightNow Mini is released under Apache-2.0. It is built on Inkling 2 Mini by Thinking Machines Lab, and it keeps that model's licence and notices in <code>LICENSE</code> and <code>NOTICE</code>. The engine runs vLLM and uses the draft model Inkling 2 Mini DFlash2 by incoai, which it prepares on your machine. Neither is redistributed here. We measured with mini-swe-agent, the SWE-bench harness and SWE-smith. The file <code>docs/licenses.md</code> lists each source with its licence and revision.</p>
+<h2>About RightNow AI</h2>
+<p>We built RightNow Mini to show what careful serving work does for an open model.</p>
+<p>Bring any Hugging Face model. RightNow AI tunes it down to the GPU kernel and hosts it on private infrastructure, with zero data retention by default. RightNow AI is a YC-backed GPU research lab.</p>

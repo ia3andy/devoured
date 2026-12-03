@@ -1,0 +1,251 @@
+<p>I saw a post on X by Florian Beer pointing out something that flew completely under my radar: Safari now ships with its own built-in Model Context Protocol server.</p>
+<p>No <code>npm</code> package, no Node.js runtime, no separate Chromium download. Apple baked it straight into macOS starting with Safari 27 (and Safari Technology Preview 247), inside <code>/usr/bin/safaridriver</code>.</p>
+<p>I tested the binary directly on my Mac (macOS 27.2.1, Safari 27.2), probed its JSON-RPC handshake, and ran a live session against <code>flaviocopes.com</code> to see what works well and what still has rough edges.</p>
+<h2>What’s already sitting in <code>/usr/bin</code></h2>
+<p>If you’re on macOS 27, the server is already on disk. Listing <code>/usr/bin/safari*</code> on my Mac shows 2 symlinks pointing to the same 167 KB binary inside <code>/System/Cryptexes/App/usr/bin/safaridriver</code>:</p>
+<pre><code>ls -l /usr/bin/safari*</code></pre>
+<pre><code>lrwxr-xr-x  1 root  wheel  42 Nov  6 06:22 /usr/bin/safaridriver -&gt; /System/Cryptexes/App/usr/bin/safaridriver
+lrwxr-xr-x  1 root  wheel  42 Nov  6 06:22 /usr/bin/safarimcp -&gt; /System/Cryptexes/App/usr/bin/safaridriver</code></pre>
+<p>Running <code>--version</code> and <code>--help</code> shows the exact Safari build and the new <code>--mcp</code> flag (along with <code>-b, --bidi</code> for WebDriver BiDi):</p>
+<pre><code>/usr/bin/safaridriver --version
+/usr/bin/safaridriver --help</code></pre>
+<pre><code>Included with Safari 27.2 (22625.2.8.11.9)
+Usage: safaridriver [options]
+	-h, --help                Prints out this usage information.
+	--version                 Prints out version information and exits.
+	-p, --port                Port number the driver should use...
+	-b, --bidi                Port number the driver should use to listen for incoming
+	                          WebSocket connections...
+	--enable                  Applies configuration changes so that subsequent WebDriver
+	                          sessions will run without further authentication.
+	--diagnose                Causes safaridriver to log diagnostic information...
+	--mcp                     Run as an MCP (Model Context Protocol) server using stdio
+	                          transport. Reads JSON-RPC from stdin, writes to stdout.</code></pre>
+<p>There’s a nice detail the official docs don’t mention.</p>
+<p>You can run <code>/usr/bin/safarimcp</code> directly without passing <code>--mcp</code>.</p>
+<p>Both commands invoke the same binary, and calling it as <code>safarimcp</code> drops you directly into JSON-RPC over stdin and stdout.</p>
+<h2>How to turn it on and connect an agent</h2>
+<p>Before any agent can open a page, Safari requires an explicit opt-in inside its settings:</p>
+<ol>
+ <li>Open <strong>Safari &gt; Settings &gt; Advanced</strong> and check <strong>Show features for web developers</strong>.</li>
+ <li>Open <strong>Safari &gt; Settings &gt; Developer</strong> and check <strong>Allow remote automation and external agents</strong> (or run <code>safaridriver --enable</code> in Terminal).</li>
+</ol>
+<p>Be careful with that second checkbox. If you leave it unchecked, <code>/usr/bin/safaridriver --mcp</code> still boots up, performs the MCP handshake, and lists all 17 tools to your agent.</p>
+<p>Everything seems to work, until the first <code>navigate_to_url</code> call fails with this error:</p>
+<pre><code>Error Domain=WebDriverErrorDomain Code=6 "Could not create a session: You must enable 'Allow remote automation' in the Developer section of Safari Settings to control Safari via WebDriver."</code></pre>
+<p>Once the toggle is on, register the server with your agent.</p>
+<p>For <strong>Claude Code</strong> (which I explain in the <strong>Claude Code Handbook</strong>):</p>
+<pre><code>claude mcp add safari-mcp -- "/usr/bin/safaridriver" --mcp</code></pre>
+<p>For <strong>OpenAI Codex</strong> (covered in the <strong>OpenAI Codex Handbook</strong>):</p>
+<pre><code>codex mcp add safari-mcp -- "/usr/bin/safaridriver" --mcp</code></pre>
+<p>For <strong>Cursor</strong> or any other client that reads <code>mcp.json</code>:</p>
+<pre><code>\{
+  "mcpServers": \{
+    "safari-mcp": \{
+      "command": "/usr/bin/safaridriver",
+      "args": ["--mcp"]
+    }
+  }
+}</code></pre>
+<p>If you’re testing with Safari Technology Preview (version 247 or later), point <code>command</code> at <code>"/Applications/Safari Technology Preview.app/Contents/MacOS/safaridriver"</code> with the same <code>--mcp</code> argument.</p>
+<p>When your agent runs its first navigation prompt, Safari opens a window with a banner right below the toolbar saying <code>"This window is controlled by &lt;clientName&gt;."</code> (using the <code>clientInfo.name</code> sent during <code>initialize</code>) and a <strong>Stop</strong> button on the right.</p>
+<p>As per Apple’s <strong>Connecting an AI agent to Safari</strong> guide, start your first prompt by asking to navigate to a URL instead of asking to list the tabs, because calling tab tools before a controlled window exists can return an error.</p>
+<h2>Probing the live server over stdio</h2>
+<p>Since the server speaks plain JSON-RPC over stdio, we can talk to it directly from a short Python script, without opening Safari or configuring an agent first.</p>
+<p>I sent an <code>initialize</code> request, a <code>notifications/initialized</code> notification, and <code>tools/list</code>, <code>resources/list</code> and <code>prompts/list</code> to <code>/usr/bin/safarimcp</code>:</p>
+<pre><code>import json, select, subprocess, time
+
+p = subprocess.Popen(
+  ['/usr/bin/safarimcp'],
+  stdin=subprocess.PIPE,
+  stdout=subprocess.PIPE,
+  text=True,
+  bufsize=1
+)
+
+def rpc(msg, wait_id=None):
+  p.stdin.write(json.dumps(msg) + '\n')
+  p.stdin.flush()
+  if wait_id is None:
+    return None
+  end = time.time() + 5
+  while time.time() &lt; end:
+    if select.select([p.stdout], [], [], 0.2)[0]:
+      obj = json.loads(p.stdout.readline())
+      if obj.get('id') == wait_id:
+        return obj
+
+init = rpc(\{
+  'jsonrpc': '2.0',
+  'id': 1,
+  'method': 'initialize',
+  'params': \{
+    'protocolVersion': '2025-03-26',
+    'capabilities': \{},
+    'clientInfo': \{'name': 'probe', 'version': '1.0'}
+  }
+}, wait_id=1)['result']
+
+rpc(\{'jsonrpc': '2.0', 'method': 'notifications/initialized'})
+tools = rpc(\{'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list', 'params': \{}}, wait_id=2)['result']['tools']
+p.stdin.close()
+p.wait(timeout=3)
+
+print(f"server:   \{init['serverInfo']['name']} \{init['serverInfo']['version']}")
+print(f"protocol: \{init['protocolVersion']}")
+print(f"tools (\{len(tools)}):")
+for t in tools:
+  print(f"  - \{t['name']}")</code></pre>
+<p>Here’s the exact handshake response it returned:</p>
+<pre><code>\{
+  "id": 1,
+  "jsonrpc": "2.0",
+  "result": \{
+    "capabilities": \{
+      "tools": \{}
+    },
+    "protocolVersion": "2024-11-05",
+    "serverInfo": \{
+      "name": "Safari",
+      "version": "1.0.0"
+    }
+  }
+}</code></pre>
+<p>It exposes tools only.</p>
+<p>Asking for <code>resources/list</code> or <code>prompts/list</code> returns JSON-RPC error <code>-32601</code> (<code>Method not found</code>).</p>
+<p>In total, Safari 27.2 registers <strong>17 tools</strong>:</p>
+<table>
+ <thead>
+  <tr>
+   <th>Group</th>
+   <th>Tools</th>
+   <th>What they cover</th>
+  </tr>
+ </thead>
+ <tbody>
+  <tr>
+   <td>Navigation and tabs</td>
+   <td><code>navigate_to_url</code>, <code>create_tab</code>, <code>list_tabs</code>, <code>switch_tab</code>, <code>close_tab</code>, <code>page_info</code>, <code>wait_for_navigation</code></td>
+   <td>Open pages, move across tabs, wait for loads, read title and URL</td>
+  </tr>
+  <tr>
+   <td>Reading and visuals</td>
+   <td><code>get_page_content</code>, <code>screenshot</code></td>
+   <td>WebKit text extraction with node UIDs, viewport or full-page PNGs</td>
+  </tr>
+  <tr>
+   <td>Interaction</td>
+   <td><code>page_interactions</code>, <code>browser_dialogs</code>, <code>evaluate_javascript</code></td>
+   <td>Batched clicks/typing/scrolling, alert/prompt handling, JS execution</td>
+  </tr>
+  <tr>
+   <td>Debugging and emulation</td>
+   <td><code>browser_console_messages</code>, <code>list_network_requests</code>, <code>get_network_request</code>, <code>set_viewport_size</code>, <code>set_emulated_media</code></td>
+   <td>Console buffers, Inspector network details, viewport sizing, <code>screen</code>/<code>print</code> media</td>
+  </tr>
+ </tbody>
+</table>
+<h2>What stands out in the tool schemas</h2>
+<p>Reading the live tool schemas I noticed a few design choices that seem to target the biggest pain points of browser MCP servers: context bloat and slow round-trips.</p>
+<h3>Token-conscious text extraction (<code>get_page_content</code>)</h3>
+<p>Instead of returning raw HTML or a huge accessibility tree, <code>get_page_content</code> uses WebKit’s text extraction and defaults to a compact <code>textTree</code> format (it also supports <code>markdown</code>, <code>text</code>, <code>json</code>, <code>html</code>, <code>plainText</code>).</p>
+<p>By default it only reads the visible <code>viewport</code>, truncates paragraphs to <code>maxWordsPerParagraph: 15</code>, removes URL query noise (<code>shortenURLs: true</code>) and only assigns node UIDs to interactive elements (<code>nodeIds: "interactive"</code>).</p>
+<p>If an output is still <strong>32 kB or more</strong>, the server writes it to a temporary file and returns the file path, instead of blowing up your agent’s context window.</p>
+<h3>Node UIDs for interactions</h3>
+<p>When <code>get_page_content</code> or <code>navigate_to_url</code> returns elements like <code>input uid=116</code>, you pass that UID directly to <code>page_interactions</code> instead of guessing fragile CSS selectors.</p>
+<p>The <code>evaluate_javascript</code> schema also mentions a <code>$uid(N)</code> macro (<code>return $uid(42).href</code>) and a <code>frameId</code> parameter for iframes. In my live test on Safari 27.2, plain JavaScript worked as expected, while calling <code>return $uid(104).tagName</code> threw <code>Can't find variable: $uid</code>. So for now, stick to standard DOM selectors inside <code>evaluate_javascript</code>.</p>
+<h3>Batched interactions that return diffs (<code>page_interactions</code>)</h3>
+<p>Most browser MCP servers make the model send one tool call to focus an input, one to type, one to click Submit, and so on, and every time it gets back a full page snapshot.</p>
+<p>Safari’s <code>page_interactions</code> instead takes an array of actions (<code>click</code>, <code>type</code>, <code>keyPress</code>, <code>scroll</code>, <code>selectText</code>, <code>selectMenuItem</code>, <code>hover</code>, <code>highlightText</code>), runs them in order, with a 400 ms settle between steps, and returns a <strong>diff</strong> of what changed on the page (unless more than 50% of the page changed, in which case it returns the full text). If a click triggers navigation, it waits until the page is loaded before returning.</p>
+<h3>Screenshots stay on disk (<code>screenshot</code>)</h3>
+<p><code>screenshot</code> saves a PNG to a temporary file (or <code>savePath</code> if passed) and returns the path, never inline base64.</p>
+<p>This is because for an agent running locally in a terminal, passing a file path is much faster than shoving megabytes of base64 into stdout, and it keeps the JSON-RPC stream fast.</p>
+<h2>Driving <code>flaviocopes.com</code> in a live session</h2>
+<p>After checking <strong>Allow remote automation and external agents</strong>, I ran a real session against <code>https://flaviocopes.com/</code> over <code>/usr/bin/safarimcp</code>.</p>
+<p>Calling <code>navigate_to_url</code> opened the controlled Safari window above and returned WebKit’s <code>textTree</code> right away, with <code>uid</code> handles already attached to links and inputs:</p>
+<pre><code>root scrollPosition=(0,0) contentSize=[1180×3492]
+  navigation label='Main navigation'
+    link uid=112 url=/blog 'GUIDES'
+    link uid=113 url=/courses
+    link uid=114 url=/apps
+    link uid=115 url=/newsletter
+  form role=search label='Search this site' autocomplete=on
+    input uid=116 title='Search 2,000+ posts' placeholder='Search 2,000+ posts'</code></pre>
+<p>Next I sent a single batched <code>page_interactions</code> call with 2 actions on <code>uid=116</code>: click the search box, then type <code>mcp</code>.</p>
+<p>Safari ran both steps in one round-trip, reported <code>"requested": 2, "successful": 2</code>, and automatically switched to <code>[full update — 77% changed]</code> because live search results replaced most of the viewport.</p>
+<h2>Safari MCP vs Playwright MCP vs Chrome DevTools MCP</h2>
+<table>
+ <thead>
+  <tr>
+   <th>Feature</th>
+   <th>Safari MCP (<code>safaridriver --mcp</code>)</th>
+   <th>Playwright MCP (<code>@playwright/mcp</code>)</th>
+   <th>Chrome DevTools MCP (<code>chrome-devtools-mcp</code>)</th>
+  </tr>
+ </thead>
+ <tbody>
+  <tr>
+   <td>Install and runtime</td>
+   <td>Built into macOS 27 / Safari 27 (167 KB binary)</td>
+   <td><code>npx @playwright/mcp@latest</code> (Node.js)</td>
+   <td><code>npx chrome-devtools-mcp@latest</code> (Node.js)</td>
+  </tr>
+  <tr>
+   <td>Browser engine</td>
+   <td>Real shipping Safari (WebKit)</td>
+   <td>Chromium, Chrome, or patched WebKit/Firefox</td>
+   <td>Chrome or Chrome for Testing</td>
+  </tr>
+  <tr>
+   <td>Tool surface</td>
+   <td>17 tools</td>
+   <td>24 tools</td>
+   <td>CDP inspection, traces, and automation tools</td>
+  </tr>
+  <tr>
+   <td>Default page read</td>
+   <td>WebKit <code>textTree</code> with UIDs + 32 kB file spillover</td>
+   <td>Accessibility snapshot</td>
+   <td>Accessibility snapshot + DevTools inspection</td>
+  </tr>
+  <tr>
+   <td>Interaction model</td>
+   <td>Batched <code>page_interactions</code> returning diffs</td>
+   <td>Single action per tool call</td>
+   <td>Single action per tool call</td>
+  </tr>
+  <tr>
+   <td>Session model</td>
+   <td>Isolated window (no personal cookies, history, or AutoFill)</td>
+   <td>Isolated by default, or persistent <code>--user-data-dir</code> / extension attach</td>
+   <td>Isolated or attach to Chrome remote debugging</td>
+  </tr>
+  <tr>
+   <td>Passkeys and Touch ID</td>
+   <td>Real Safari window supports manual macOS Touch ID sign-in</td>
+   <td>No native iCloud Keychain Touch ID passkeys in Playwright Chromium</td>
+   <td>Depends on attaching to a regular signed-in Chrome profile</td>
+  </tr>
+  <tr>
+   <td>OS support</td>
+   <td>macOS only</td>
+   <td>macOS, Linux, Windows</td>
+   <td>macOS, Linux, Windows</td>
+  </tr>
+ </tbody>
+</table>
+<h2>Privacy, isolation, and why Touch ID passkeys matter</h2>
+<p>Apple’s <strong>WebKit announcement post</strong> is very clear about the privacy boundary: the server runs locally, does not make any network calls on its own, and the window it controls is isolated from your personal browsing history, cookies, and AutoFill.</p>
+<p>This is good news if you don’t want a coding agent to quietly read your personal Gmail tab or grab your saved form data.</p>
+<p>But the flip side of using real Safari instead of a bundled Chromium or an Electron in-app browser is what Florian points out with Touch ID. When I wrote about <strong>how AI agents can log in without seeing your passwords</strong>, <strong>passkeys</strong> were one of the hardest walls for browser automation, because headless and bundled browsers do not participate in the macOS native iCloud Keychain Touch ID flow.</p>
+<p>With Safari’s MCP server, the window is a real visible Safari window on your Mac. The agent can navigate to a site protected by a passkey, pause while you tap Touch ID yourself to sign into that isolated window, and then continue inspecting the authenticated dashboard, without ever touching your password manager or your personal tabs.</p>
+<h2>How I would use it (and where it doesn’t fit)</h2>
+<p>I would use Safari MCP first for catching Safari-specific layout and CSS bugs on <code>flaviocopes.com</code> and my Astro apps. Playwright’s WebKit build is great for CI coverage, but it’s a patched WebKit binary, not the shipping Safari app. Letting Claude Code or Codex open <code>http://localhost:4321</code> in real Safari, resize the viewport, and check <code>browser_console_messages</code> removes that last manual Safari pass.</p>
+<p>I would also reach for it with admin panels behind Touch ID passkeys, where I don’t want to mint a separate API token or maintain a second Chrome profile. Letting the agent open the login page in Safari, while I tap Touch ID once, is much simpler than fighting an in-app browser.</p>
+<p>Where I would skip it and stay with Playwright or Chrome DevTools MCP:</p>
+<ul>
+ <li>Automated test suites and CI. Safari MCP is macOS-only and opens a visible window rather than a headless Linux container, so Playwright is still the right fit for repeatable end-to-end tests.</li>
+ <li>Deep performance profiling. <code>list_network_requests</code> and <code>get_network_request</code> cover headers, bodies, and timing, and you can read Navigation Timing via <code>evaluate_javascript</code>, yet Chrome DevTools MCP gives you full traces when hunting down slow renders.</li>
+ <li>Persistent logged-in agent profiles. Because Safari isolates every automation session, it won’t keep you signed in across restarts the way a dedicated Chrome <code>--user-data-dir</code> profile does.</li>
+</ul>
+<p>If you already run macOS 27 with Claude Code, Codex or Cursor, just flip that Developer checkbox in Safari and add <code>/usr/bin/safaridriver --mcp</code> to your config.</p>

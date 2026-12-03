@@ -1,0 +1,125 @@
+<p>Someone on your platform team changes one setting on the trace-sampling gateways. It's a reasonable change: they want tail sampling to wait a bit longer before deciding which traces to keep.</p>
+<p>A couple of minutes later, the gateway's export errors are still at 0%. Its queue is empty, nothing is dropped on the way out, and its connection to New Relic is healthy. Judging by the export side, the pipeline looks fine.</p>
+<p>It isn't. The gateway has started turning traces away at the door.</p>
+<p>That's a real run from our lab, and it's a common way for a collector to lose data. The good news: you don't need to know where to look. One number on the collector's summary page tells you something is wrong, one click shows you why and where, one config change fixes it. This post walks through it end to end with Collector Observability, which shows a collector’s internal telemetry in New Relic.</p>
+<h2>Why gateways run out of memory</h2>
+<p>Lots of teams run a tier of <strong>gateway</strong> collectors: apps and agents send telemetry to the gateways, and the gateways send it on to New Relic. Gateways are also a common home for <strong>tail sampling</strong>. Instead of deciding up front which traces to keep, the gateway holds a trace's spans in memory for a while, giving the rest of the trace time to arrive, then decides. How long it waits is the <code>decision_wait</code> setting.</p>
+<p>So the memory math is roughly: <strong>spans held ≈ spans per second × decision wait.</strong> Wait longer, and the gateway holds proportionally more.</p>
+<p>To keep a collector from running out of memory and crashing, the OpenTelemetry Collector's documentation recommends running the <strong>memory limiter</strong> processor on every collector. When memory use gets close to the limit you set, the limiter starts turning new data away with a "data refused due to high memory usage" error. Senders typically retry, but if the pressure lasts, their buffers can fill up and data can be dropped on their side.</p>
+<h2>Enable internal telemetry in one step</h2>
+<p>Collectors don't send their own telemetry anywhere by default, so the one setup step is turning on the collector's <strong>internal telemetry</strong> and pointing it at New Relic. Collector Observability works with any OTel collector. With NRDOT, New Relic's collector distribution, you can add a <code>--config</code> flag that layers New Relic's example config on top of your own:</p>
+<pre><code>docker run \
+  -p 4317:4317 -p 4318:4318 \
+  -e INTERNAL_TELEMETRY_NEW_RELIC_LICENSE_KEY='...' \
+  -e INTERNAL_TELEMETRY_SERVICE_NAME='my-gateway' \
+  -v "$(pwd)/gateway-config.yaml:/etc/nrdot-collector/config.yaml" \
+  -v "$(pwd)/internal-telemetry-config.yaml:/etc/nrdot-collector/config-internal.yaml" \
+  newrelic/nrdot-collector:2.7.3 \
+  --config=/etc/nrdot-collector/config.yaml \
+  --config=/etc/nrdot-collector/config-internal.yaml</code></pre>
+<p>Here <code>gateway-config.yaml</code> is the gateway config you already run; the second file adds the collector's own telemetry. (If your config already sets <code>service::telemetry</code>, see the setup docs on how the two files merge.) The lighter <code>normal</code> metrics level (<code>INTERNAL_TELEMETRY_METRICS_LEVEL=normal</code>) covers everything in this post. If your account isn't in the US region, also set <code>INTERNAL_TELEMETRY_OTLP_ENDPOINT</code>.</p>
+<h2>Read the summary KPIs</h2>
+<p>Open your collector under <strong>APM &amp; Services &gt; Services - OpenTelemetry</strong>, and the summary page leads with six KPIs.</p>
+<p>Think of your collector as a building with a front door and a back door. Telemetry comes in the front, gets processed, and leaves out the back toward New Relic. On a healthy day, what comes in goes out: <strong>Items received ≈ Items sent.</strong></p>
+<p>When those two stop matching, the other four KPIs tell you where the data went:</p>
+<table>
+ <tbody>
+  <tr>
+   <td><strong>Where the data is</strong></td>
+   <td><strong>KPI</strong></td>
+   <td><strong>Healthy value</strong></td>
+  </tr>
+  <tr>
+   <td>Coming in the front door</td>
+   <td><strong>Items received</strong></td>
+   <td>your normal rate</td>
+  </tr>
+  <tr>
+   <td>Turned away at the front door</td>
+   <td><strong>Receiver refused</strong></td>
+   <td>0</td>
+  </tr>
+  <tr>
+   <td>Waiting inside to be sent</td>
+   <td><strong>Queue saturation</strong></td>
+   <td>low</td>
+  </tr>
+  <tr>
+   <td>Thrown out because the waiting area is full</td>
+   <td><strong>Queue drops</strong></td>
+   <td>0</td>
+  </tr>
+  <tr>
+   <td>Failed on the way out the back door</td>
+   <td><strong>Export failure rate</strong></td>
+   <td>0%</td>
+  </tr>
+  <tr>
+   <td>Out the back door</td>
+   <td><strong>Items sent</strong></td>
+   <td>≈ Items received</td>
+  </tr>
+ </tbody>
+</table>
+<p>One thing to keep in mind: data that's turned away at the front door never gets in. So received and sent can still match even while the collector is refusing data. That's why <strong>Receiver refused</strong> is the KPI to watch in this post, and why it should normally sit at zero.</p>
+<h2>See it: one KPI moves</h2>
+<p>Now the config change. We raised <code>decision_wait</code> from 10 seconds to 90 seconds, the kind of thing you'd do to keep long-running traces intact. Traffic didn't change.</p>
+<pre><code>processors:
+  tail_sampling:
+    decision_wait: 90s   # was 10s</code></pre>
+<p>About a minute and a half later, <strong>Receiver refused</strong> jumped from 0 to about 44 spans per second. Every other loss KPI stayed at zero: no queue drops, no export failures. And Items received fell from 1.85k to about 1.12k spans per second, as senders were turned away and fell behind.</p>
+<p>Those spans don't vanish at the gateway: they're refused, and they back up at the senders. If the pressure lasts, senders drop them once their buffers fill, often with nothing more than a line in their own logs.</p>
+<h2>Understand it: one click</h2>
+<p>Click <strong>Receiver refused</strong>. The detail view puts the charts that most often explain refusals right next to it, starting with the memory limiter. Here, the <strong>memory limiter drop ratio</strong> climbs while the collector's memory levels off: the memory limiter is doing its job, and it's what's refusing the data.</p>
+<p>The collector's own logs say the same thing, in plain words: <code>Memory usage is above soft limit. Refusing data</code>. You'll find them in the collector entity's <strong>Logs</strong> view.</p>
+<h2>Fix it: hold less, or make room</h2>
+<p>Whatever is using the memory, the general fixes for memory pressure are the same:</p>
+<ul>
+ <li><strong>Hold less.</strong> Undo or tune whatever grew the collector's working set.</li>
+ <li><strong>Give it more room.</strong> Raise the limiter's limit along with the container's memory, and leave headroom.</li>
+ <li><strong>Spread the load.</strong> Run more collector instances.</li>
+</ul>
+<p>In our lab, the cause was a single setting, so the fix was to put <code>decision_wait</code> back to 10 seconds.</p>
+<h2>Get paged next time</h2>
+<p>Receiver refused normally sits at zero, which makes it a simple alert:</p>
+<pre><code>SELECT rate(sum(otelcol%receiver%refused%spans%) + sum(otelcol%receiver%refused%metric%points%) + sum(otelcol%receiver%refused%log%records%), 1 second)
+FROM Metric
+FACET entity.name</code></pre>
+<p>Set the threshold to above 0 for at least 5 minutes, so a short burst the limiter absorbs doesn't page anyone.</p>
+<h2>Cheat sheet: what other failures look like</h2>
+<table>
+ <tbody>
+  <tr>
+   <td>What's wrong</td>
+   <td>What the KPIs show</td>
+   <td>Where to confirm</td>
+   <td>Usual fix</td>
+  </tr>
+  <tr>
+   <td><strong>Memory pressure</strong></td>
+   <td>Receiver refused above 0, Items received down</td>
+   <td>Receiver refused → memory limiter drop ratio</td>
+   <td>Hold less, add memory, or scale out</td>
+  </tr>
+  <tr>
+   <td><strong>Slow next hop</strong></td>
+   <td>Sent down and queue saturation climbing</td>
+   <td>Queue drops → queue size vs capacity</td>
+   <td>More consumers, bigger queues, longer timeouts</td>
+  </tr>
+  <tr>
+   <td><strong>Next hop unreachable</strong></td>
+   <td>Sent falls toward zero; export failures and queue drops climb</td>
+   <td>Export failure rate → failure rate chart</td>
+   <td>Retry and queue sizing, fix next hop</td>
+  </tr>
+  <tr>
+   <td><strong>Traffic spike</strong></td>
+   <td>Received rises and sent levels off; queue drops</td>
+   <td>Queue saturation → queue size vs capacity</td>
+   <td>More capacity, scale out, or sample upstream</td>
+  </tr>
+ </tbody>
+</table>
+<h2>Wrapping up</h2>
+<p>When something's off with a collector, start with the six KPIs, open whichever one moved, and let the detail view and logs tell you why. With this alert in place, a recurrence triggers a notification instead of waiting for someone to notice missing traces.</p>
