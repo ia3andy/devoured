@@ -1,0 +1,110 @@
+<h2>Train 125M transformer</h2>
+<p>Train a 125M transformer on WikiText-103 as a baseline, then find three ways to improve it and test them in parallel on the GPUs.</p>
+<h3>WikiText-103 for the 125M runs</h3>
+<p>Tokenize, deduplicate, filter, pack, and shard the corpus for 4× H100.</p>
+<pre><code>from datasets import load_dataset
+from transformers import AutoTokenizer
+
+wiki = load_dataset("wikitext", "wikitext-103-raw-v1")
+\{split: ds.num_rows for split, ds in wiki.items()}</code></pre>
+<pre><code>tokenizer = AutoTokenizer.from_pretrained("gpt2")
+tokens = count_tokens(wiki["train"], tokenizer)</code></pre>
+<pre><code>stats = corpus_stats(wiki, tokenizer=tokenizer)
+stats</code></pre>
+<table>
+ <thead>
+  <tr>
+   <th>split</th>
+   <th>articles</th>
+   <th>words</th>
+   <th>gpt2_tokens</th>
+   <th>median_tokens</th>
+  </tr>
+ </thead>
+ <tbody>
+  <tr>
+   <td>train</td>
+   <td>28,475</td>
+   <td>103.2M</td>
+   <td>117.9M</td>
+   <td>3,412</td>
+  </tr>
+  <tr>
+   <td>validation</td>
+   <td>60</td>
+   <td>217K</td>
+   <td>248K</td>
+   <td>3,398</td>
+  </tr>
+  <tr>
+   <td>test</td>
+   <td>60</td>
+   <td>245K</td>
+   <td>280K</td>
+   <td>3,905</td>
+  </tr>
+ </tbody>
+</table>
+<pre><code>lsh = MinHashLSH(threshold=0.8, num_perm=128)
+dupes = find_duplicates(wiki["train"], lsh, shingle=5)
+deduped = wiki["train"].filter(lambda row, i: i not in dupes, with_indices=True)</code></pre>
+<pre><code>clean = deduped.filter(lambda row: not is_heading(row["text"]))
+clean = clean.map(strip_markup, num_proc=32)
+kept = count_tokens(clean, tokenizer)</code></pre>
+<pre><code>packed = \{ctx: pack(clean, tokenizer, ctx, eos=True) for ctx in (1024, 2048)}
+\{ctx: summary(seqs) for ctx, seqs in packed.items()}</code></pre>
+<pre><code>shards = write_shards(packed[1024], "data/shards", n=64)
+leaks = ngram_overlap(wiki["validation"], wiki["test"], clean, n=13)
+shard_balance(shards, gpus=4), leaks</code></pre>
+<p><strong>114.6M training tokens in 64 shards.</strong> Packed at 1,024 and 2,048 context. No validation or test leakage.</p>
+<h3>What improves a 125M language model on WikiText-103?</h3>
+<p>Twelve training runs on 4× H100, from single changes to a combined recipe scaled to 760M.</p>
+<h5>Summary</h5>
+<p>Every architecture change beat the 2.824 baseline. SwiGLU with RMSNorm helped most on its own, and the gains stack: combining all changes reached <strong>2.498</strong>, down 11.5%. The combined recipe keeps its lead at 350M and 760M parameters.</p><strong>Ablations from the combined model</strong>
+<table>
+ <thead>
+  <tr>
+   <th>Run</th>
+   <th>Val loss</th>
+   <th>Δ</th>
+  </tr>
+ </thead>
+ <tbody>
+  <tr>
+   <td>All improvements</td>
+   <td>2.498</td>
+   <td>—</td>
+  </tr>
+  <tr>
+   <td>− RoPE</td>
+   <td>2.559</td>
+   <td>+0.061</td>
+  </tr>
+  <tr>
+   <td>− Warmup + tying</td>
+   <td>2.574</td>
+   <td>+0.076</td>
+  </tr>
+  <tr>
+   <td>− SwiGLU</td>
+   <td>2.617</td>
+   <td>+0.119</td>
+  </tr>
+  <tr>
+   <td>SwiGLU, 3 seeds</td>
+   <td>2.646 ± 0.008</td>
+   <td></td>
+  </tr>
+ </tbody>
+</table>
+<h5>Limitations</h5>
+<p>Each scale was trained once with a fixed 2.4B-token budget per 125M parameters. Only the SwiGLU variant was repeated across seeds. Results come from WikiText-103 validation loss alone, with no downstream evaluation.</p>
+<h5>Next steps</h5>
+<p>Repeat the combined recipe across seeds, then train to 1.3B on the same node.</p>
+<h2>Why Qualia works</h2>
+<ol>
+ <li><strong>Coordinates dozens of research agents.</strong> Qualia breaks research goals into focused experiments that agents work on in parallel.</li>
+ <li><strong>Research accumulates across sessions.</strong> Qualia remembers your experiments, findings, and assumptions in a shared knowledge graph that persists across sessions.</li>
+ <li><strong>Traceable.</strong> Everything the agent does or says has provenance and is traceable to a query or line of code.</li>
+ <li><strong>A beautiful UI that runs wherever you are.</strong> Qualia is built on primitives that run on any platform — desktop, Linux cluster, or in the cloud.</li>
+</ol>

@@ -1,0 +1,96 @@
+<p>Until now the Kafka Simulator was a cluster you could only poke from inside the browser. v2.4 opens it to your own tools. A small open source program, monedula-sim-bridge, runs on your computer and speaks the Kafka protocol on 127.0.0.1. Every request it gets goes to the playground tab, and the simulated cluster answers it. Your producers, consumers and admin UIs then show up on the canvas next to the simulated ones.</p>
+<p>It also let us do something we had wanted for a long time: test the simulator against Apache Kafka itself. We ran Kafka’s own test tools through 13 failure scenarios, once against the simulator and once against a real Apache Kafka 4.3.1 cluster, and every check passed on both.</p>
+<p>To show what that means in practice, we pointed four real tools at one simulated cluster: kcat as a producer and a consumer group, Kafbat UI and Confluent Control Center Next Gen. The cluster was the 2.5-DC stretched topology from free play. Then we killed a whole data center.</p>
+<h2>Three commands to connect</h2>
+<pre><code>monedula-sim-bridge
+# monedula-sim-bridge 1.0.1
+# Pairing code: K7Q2MZ
+# WebSocket:    ws://127.0.0.1:19190/</code></pre>
+<p>Open free play, press Connect your apps and type the code. The bridge then opens one Kafka port per simulated broker, from 19092 up, and any client can bootstrap from 127.0.0.1:19092:</p>
+<pre><code>kcat -b 127.0.0.1:19092 -L</code></pre>
+<p>Nothing connects on its own. Each page load starts disconnected, and only the Connect button opens the local socket. Connect your first app walks through it step by step.</p>
+<h2>What the playground sees</h2>
+<p>Three real apps on a 2.5-DC cluster. The bridge groups connections by client id and shows each app’s client library and version.</p>
+<p>Every app is grouped by its client id, whatever number of brokers it connects to. It becomes a producer on its first record, a consumer on its first fetch and an admin on its first describe. The list under the status pill shows what each one is: Kafbat UI reports itself as the Java client 7.9.10, kcat as librdkafka 1.8.2.</p>
+<p>The cluster in the picture is the 2.5-DC stretched topology: two data centers with three brokers each, two synchronous replicas and one observer per site, and a third site that holds only a KRaft voter. <code>orders</code> has four synchronous replicas and <code>min.insync.replicas=3</code>, so every acknowledged record sits in both data centers. A controller-only third site is plain Apache Kafka; observers and their automatic promotion are a Confluent Server feature (Multi-Region Clusters), and the simulator models both.</p>
+<h2>kcat: produce, consume, measure</h2>
+<p>kcat needs no setup at all. A consumer reads records from both worlds: the JSON orders our kcat producer wrote, and the <code>M10</code> record of the simulated producer. Since the simulator models no payloads, a simulated record carries its key as its value.</p>
+<p>Real output, unedited. One record with <code>acks=all</code> takes 0.5 to 1.1 seconds; a burst over the produce quota gets a throttle time back.</p>
+<h3>Timings</h3>
+<p>The simulated cluster does not run at network speed. The bridge sends the tab a tick every 1200 ms, and the cluster advances one step per tick, so you can follow every record across the canvas.</p>
+<table>
+ <thead>
+  <tr>
+   <th>What</th>
+   <th>Measured</th>
+  </tr>
+ </thead>
+ <tbody>
+  <tr>
+   <td>Metadata and other admin requests</td>
+   <td>answered at once, between ticks</td>
+  </tr>
+  <tr>
+   <td>One record, <code>acks=all</code>, to a 4-replica partition across two sites</td>
+   <td>0.48 to 1.09 s, depending on when in the tick it arrives</td>
+  </tr>
+  <tr>
+   <td>Producer ack to consumer delivery</td>
+   <td>the same tick: the consumer’s waiting fetch is answered as the high watermark moves</td>
+  </tr>
+  <tr>
+   <td>Leader failover after a whole data center dies</td>
+   <td>about 2.5 s, two ticks</td>
+  </tr>
+ </tbody>
+</table>
+<p>Record timestamps are simulation time placed on your clock, so kcat, Kafbat and Control Center show today’s date and time.</p>
+<h3>Throttling</h3>
+<p>Every record stays in the playground for the session, so the bridge caps each app at 200 records a second. An app that has been quiet saves up to 3000 records and writes a backlog at once, at most 1000 records a tick. It works like a Kafka produce quota. A batch that is over the budget is not split: it goes in whole, and the answer carries a throttle time that tells the client how long to wait. The client’s next batch waits until that debt is paid.</p>
+<p>You can see it in the third run above. kcat piped 4000 records in batches of 1000. The 3000 the bucket had saved went out at once, a tick at a time, and the answers said <code>throttled request for 5000ms</code>: the 1000 records over the budget need five seconds at 200 a second. The last batch went in whole, as a debt, so the run took 3.8 seconds, and the client’s next batch would wait for the debt.</p>
+<h2>Kafbat UI</h2>
+<p>Kafbat UI works with no special settings. Point it at 127.0.0.1:19092 and it lists the brokers, the topics, the consumer groups and the KRaft quorum. It can create and delete topics, change topic configs, reset group offsets, produce messages and purge records.</p>
+<p>Kafbat UI reads the same partition as everyone else: the kcat orders and the simulated producer’s M-records, interleaved in offset order.</p>
+<p>One thing looks odd at first: Kafbat 1.5.1 shows the cluster version as “Unknown”. The bridge reports Kafka 4.4, and Kafbat’s version table ends at 4.3. A real 4.4 cluster gets the same label.</p>
+<h2>Confluent Control Center Next Gen</h2>
+<p>Control Center connects too, in its management mode (<code>CONTROL_CENTER_MODE_ENABLE=management</code>) with internal topics at replication factor 3. Its normal mode wants about 60 Kafka Streams topics, far more than free play lets a cluster hold. In management mode the topics, the message viewer, the topic settings and the consumer lag views all work.</p>
+<p>Control Center lists the simulated group <code>g1</code> as a KIP-848 Consumer-protocol group, right next to the real kcat group on the Classic protocol.</p>
+<p>Simulated groups are visible to admin tools as well. <code>g1</code> runs inside the simulator with the cooperative-sticky assignor, so it is described as a KIP-848 group, while kcat’s <code>kcat-readers</code> uses the classic protocol. Real clients cannot join a simulated group, but tools can watch both.</p>
+<h2>Kill a data center</h2>
+<p>This is the part a test container cannot give you. With the kcat producer writing about 8 orders a second with <code>acks=all</code> and the kcat group reading them, we pressed kill dc-a in the Failure tab. That takes down broker-1, which led <code>orders</code>, two more brokers and dc-a’s KRaft voter.</p>
+<p>13 seconds after dc-a died: broker-4 in dc-b leads, the dc-b observer was promoted into the ISR, and the witness kept the controller quorum alive.</p>
+<p>Here is what kcat’s debug log recorded, in wall-clock time from the click:</p>
+<ul>
+ <li>0.17 s: the last batch acknowledged by broker-1, which was already in flight.</li>
+ <li>0.45 s: the connection to broker-1 drops. librdkafka refreshes metadata and finds broker-4 in dc-b as the new leader.</li>
+ <li>2.48 s: the first batch acknowledged by broker-4. From then on, one batch per tick, as before.</li>
+</ul>
+<p>No delivery failed, and the consumer group saw every order once, with no gaps. The reason is the 2.5-DC design. dc-b alone has only two synchronous replicas, one short of <code>min.insync.replicas=3</code>. Its observer, broker-6, is promoted into the ISR, so writes keep going. The witness voter in dc-c gives dc-b’s controller a majority, so the leader election can happen at all.</p>
+<p>The same moment in Kafbat UI: three brokers left, two under-replicated partitions, every partition still online.</p>
+<h3>And bring it back</h3>
+<p>Restart dc-a from the same tab and its brokers catch up, rejoin the ISR, and broker-1 takes the leadership back. The observer goes back to async. This is where our kcat consumer saw something the failover did not show: ten orders twice.</p>
+<p>kcat’s debug log explains it. A batch of ten was waiting for its <code>acks=all</code> on broker-4 when the leadership moved back to broker-1. The batch had already been written and copied to the other replicas, but the answer was <code>NOT_LEADER_OR_FOLLOWER</code>, so librdkafka sent it again to the new leader. kcat does not turn on idempotence by default, so nothing told the broker it was a retry, and the log got the ten records at two sets of offsets. A real cluster behaves the same way.</p>
+<p>We ran it again with <code>-X enable.idempotence=true</code>: the same kill, the same restart, the same <code>NOT_LEADER_OR_FOLLOWER</code> and retry. This time the simulated leader recognized the retried batch by its producer id and sequence numbers, as a broker does, and the consumer read all 728 orders once each.</p>
+<h2>Transactions and the new consumer protocol</h2>
+<p>Real clients get the newer Kafka features too, not stand-ins. A producer with a <code>transactional.id</code> commits or aborts across partitions, a second producer with the same id fences the first, and <code>read_committed</code> consumers see only committed records. <code>kafka-transactions.sh</code> lists, describes and aborts transactions as it does against a broker.</p>
+<p>Consumers with <code>group.protocol=consumer</code> get KIP-848 itself: the coordinator assigns the partitions, and members move to them through their heartbeats. A group can also switch between the classic and the consumer protocol while it has members, as on Kafka 4.4. Static members and regular-expression subscriptions work as well.</p>
+<h2>Kafka Streams</h2>
+<p>A stock Kafka Streams app runs against free play too. Its internal topics keep the names Streams generates, and <code>processing.guarantee=exactly_once_v2</code> works with Streams’ own 10 second transaction timeout: an instance that takes over writes its backlog inside its transactions, because the produce quota lets an app write up to 3000 saved-up records at once.</p>
+<p>We ran Kafka’s own <code>WordCountDemo</code> from Kafka Streams 4.3.1 that way, with a repartition topic and a changelog-backed store, and killed the leader of an output partition, then the app itself. The new instance restored its state from the changelog, and a <code>read_committed</code> reader of the output saw each word’s count run 1, 2, 3 and on, none repeated or skipped, as on a real Kafka cluster with the same kills.</p>
+<h2>Tested against Apache Kafka</h2>
+<p>A simulator is only useful if it behaves like the real thing, so we checked it against Apache Kafka. We took the tools Kafka’s own system tests use (<code>VerifiableProducer</code>, <code>VerifiableConsumer</code> and <code>TransactionalMessageCopier</code> from Apache Kafka 4.3.1), unmodified, and ran 13 scenarios twice: against the simulator, and against a real three-broker Apache Kafka 4.3.1 cluster, with the same faults and the same checks.</p>
+<p><strong>Every check passed on both.</strong> No acknowledged record was lost or written twice, offsets had no gaps, each key kept its order, no partition had two owners, and the exactly-once output was read exactly once. The same checks also pass on the simulator’s other setups and with franz-go and librdkafka clients.</p>
+<h2>kaf-mirror 2.0</h2>
+<p>Scalytics released kaf-mirror 2.0.0 on 27 November, and the simulator and the kaf-mirror guide page follow it. A copied record now keeps its source partition and its source timestamp.</p>
+<h2>KafScale 2.1</h2>
+<p>KafScale released 2.1.0 on 26 November, and the KafScale guide page and the diskless comparison now describe it, with every source link at the v2.1.0 tag. The headline change is the idempotent producer, still without transactions: a Kafka client can keep its default <code>enable.idempotence=true</code> with <code>acks=all</code>, and a retry after an uncertain write gets its original offsets back instead of a second copy.</p>
+<h2>What it does not do</h2>
+<p>The simulator is a cluster you watch, not a test broker, and the bridge refuses what it cannot do faithfully:</p>
+<ul>
+ <li>Transactions and the KIP-848 consumer protocol on the diskless setups whose implementations do not offer them.</li>
+ <li>Plaintext on 127.0.0.1 only: no TLS, no SASL, no clients on another machine. A tool in Docker needs a container that forwards its 127.0.0.1 ports to the host.</li>
+ <li>Chrome, Edge and Firefox. Safari blocks a local WebSocket from an https page.</li>
+ <li>Free play in the full playground only, not scripted scenarios or embeds.</li>
+</ul>
+<h2>Try it</h2>
+<p>Install monedula-sim-bridge, open free play, and connect whatever you already use. Then kill the broker that leads your topic and read what your client logs.</p>
