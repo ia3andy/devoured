@@ -1,0 +1,63 @@
+<h1>Announcing Docker VMM GA</h1>
+<p>Today we are announcing general availability (GA) of Docker VMM: our new virtualization layer under Docker Desktop, optimized for container workloads. Common real-world tasks are about twice as fast, and memory is automatically reclaimed when your containers finish. Available on macOS, Windows (x86), and Linux with Docker Desktop v4.101.</p>
+<p>Docker VMM has been in beta for several months while we hardened it and iterated on performance. We will gradually transition to it as the default for new installs. If you already use Docker Desktop, nothing changes: you stay on your current backend, but you can switch if you want. The other backend solutions are still supported, so new installs can select the option that is best for you.</p>
+<h2>Why we built our own VMM</h2>
+<p>Docker Desktop makes it easy to run Linux containers on Mac and Windows. To support this, it creates and manages a Linux VM for you and handles the complex integration of host networking and file sharing, so containers run fast and stay isolated from your machine. The virtual machine monitor (VMM) creates that VM using the native host OS virtualization tools.</p>
+<p>Docker Desktop has previously relied on third-party VMM technologies. Now it runs on Docker VMM, built by us from the ground up. That means we own the full stack, can tune every part of the engine for container workloads, and keep improving it on our own schedule. That gives you:</p>
+<ul>
+ <li><strong>Performance.</strong> The VMM is built for running containers, so we can optimize the paths you feel: file sharing, disk, and memory.</li>
+ <li><strong>Isolation.</strong> Docker VMM runs a fully isolated VM on every platform. That boundary matters more now that developers run AI agents and generate code on their laptops. On Windows, you no longer have to choose between isolation and performance: Docker VMM runs a VM as isolated as Hyper-V’s, searches a large codebase about seven times faster, and returns memory to Windows when your containers finish, whereas Hyper-V holds its full allocation the whole time.</li>
+ <li><strong>Stability.</strong> Docker creates and manages the VM, so Docker Desktop no longer depends on an environment it doesn’t control. When something goes wrong in the layer underneath, we can now fix it directly.</li>
+ <li><strong>Room to innovate.</strong> With one virtualization layer across macOS, Windows, and Linux, improvements reach every platform at once, and we can build features that depend on controlling the VM rather than waiting for someone else’s roadmap.</li>
+ <li><strong>One technology across Docker.</strong> Docker Desktop and Docker Sandboxes run on the same underlying virtualization technology on macOS, Windows, and Linux. Developers get the same behavior across their tools and machines, and organizations have one virtualization layer to evaluate, secure, and manage instead of one per product and platform.</li>
+</ul>
+<h2>Memory released back to your machine</h2>
+<p>Docker Desktop usually runs in the background while you work, so memory held by its VM is memory your browser, IDE, and other tools can’t use.</p>
+<p>Until now, how much memory the VM held depended on the backend. Some reserve a fixed amount up front and hold all of it, whether your containers use it or not. Others start small and grow as your containers need more, but keep that memory after the work is done.</p>
+<p>With Docker VMM, your containers are still allocated more memory when they need it. However, now when those containers finish, that memory is returned to your machine, so Docker Desktop holds only what your containers are using, and the rest is free for everything else you run.</p>
+<p>On Windows, Docker Desktop’s Hyper-V backend reserves the VM’s full memory allocation up front and holds it the whole time. The WSL 2 backend already reclaims memory. Docker VMM gives you WSL 2’s memory behavior with Hyper-V’s isolation, in a standalone VM that Docker creates and manages.</p>
+<p>So you can run memory-heavy work, such as a large image build, a test suite with its databases, or a local Kubernetes cluster, and give it the memory it needs. When the job finishes, that memory is reclaimed by your machine.</p>
+<h2>Faster work in your project folder</h2>
+<p>Bind mounts share your project folder from the host into a container. They’re how a Compose service <code>(volumes: - .:/app)</code> or a dev container sees your code, so anything that runs in the container goes through them: the service reading your source, and the installs, builds, and test runs you start there. In a dev container, that’s nearly everything, because your terminal, editor tooling, and tests all run inside it. With Docker VMM, everyday work in a large repository finishes faster. Using the PostHog repository, a large open-source monorepo, as the example project:</p>
+<ul>
+ <li><strong>Searching a large codebase for the first time: 2.6x on Mac; on Windows, 19.5x against WSL 2 and 7.0x against Hyper-V.</strong> Running a search across the whole repository, as grep or your editor does right after you open a project.</li>
+ <li><strong>Checking out a second working copy: 2.2x on Mac; on Windows, 6.8x against WSL 2 and 3.7x against Hyper-V.</strong> Creating a second working copy of a large git repository with <code>git worktree add</code>, so you can work on two branches side by side.</li>
+</ul>
+<p>On Windows, these checks keep the project on the Windows drive. For WSL 2, Docker recommends keeping code inside the WSL file system, which is faster on the backend, so the WSL 2 comparison reflects the Windows-drive setup.</p>
+<p>Underneath, three kinds of file access got faster, and each maps to work you do in a Compose stack or dev container:</p>
+<ul>
+ <li><strong>Many small files and their metadata: 2.3x on Mac; on Windows, 4.6x against WSL 2 and 6.4x against Hyper-V.</strong> Creating, reading, and deleting thousands of tiny files. That’s what installing dependencies into the project looks like to the file system: <code>npm install</code> into <code>node_modules</code>, <code>composer install</code> into <code>vendor/</code>, or unpacking a source tree.</li>
+ <li><strong>Mixed random reads and writes: 1.7x on Mac; on Windows, 2.1x against WSL 2 and 1.2x against Hyper-V.</strong> Builds and test runs that read the source tree and write their output back into it, such as <code>tsc</code>, <code>jest</code>, <code>pytest</code>, or <code>go test</code>, work this way.</li>
+ <li><strong>Random reads from a large file: 1.4x on Mac; on Windows, 3.2x against WSL 2 and 4.6x against Hyper-V.</strong> Reading small pieces of a large file in random order. That’s how stateful dev services read data kept in your project folder: a SQLite development database, a local search index, or a dataset loaded by a notebook.</li>
+</ul>
+<h2>Faster disk inside your containers</h2>
+<p>Not everything goes through your project folder. Each container also has its own file system, a writable layer stored on the VM’s disk for state that’s only needed by processes inside the container: database files, caches, logs, temp files, and the layers of the images you build. That disk is faster with Docker VMM, which impacts the following types of workloads:</p>
+<p><strong>Throwaway test databases.</strong> Integration tests often need a real database. Testcontainers and Compose test stacks start a fresh Postgres, MySQL, Redis, or MongoDB for each run, so the data lives inside the container. Every test that inserts rows, runs a query, or resets state reads and writes to disk, so a faster disk means a faster test suite. Dev services that keep their data and logs inside the container, such as Elasticsearch, OpenSearch, or Kafka, work the same way.</p>
+<ul>
+ <li><strong>Random reads from a large file: 1.4x on Mac; on Windows, 2.1x against WSL 2 and 1.7x against Hyper-V.</strong> Reading small pieces of a large file in random order, as a database lookup or index scan does.</li>
+ <li><strong>Random writes to a large file: 1.5x on Mac; on Windows, 1.3x against both WSL 2 and Hyper-V.</strong> Updating small pieces of a large file in random order, as a cache or a test database running with fsync off does.</li>
+</ul>
+<p><strong>Image builds.</strong> Every build step writes to the same disk. <code>COPY</code> brings your source tree into a layer, and <code>RUN npm install</code>, <code>pip install</code>, or <code>apt-get</code> unpacks thousands of files into the next one.</p>
+<ul>
+ <li><strong>Building an image that copies in a large source tree: 1.2x on Mac and against WSL 2 on Windows; about the same as Hyper-V.</strong> Copying a fresh PostHog checkout into an image and exporting it.</li>
+</ul>
+<h2>How we measured, and how to check it yourself</h2>
+<p>The figures in this post come from a MacBook Pro with M5 Max and a Dell XPS 15 with an Intel Core i9-13900H, with the VM given 18 CPUs and 16 GiB of memory, and each is the median of repeated runs. We ran the same suite across multiple iterations in differing order to get a fair benchmark. Benchmark details at the end of this post lists what each check runs and the measured times.</p>
+<p>You can check the comparison on your own machine; we’ve written a reproduction guide: step-by-step instructions for running representative checks yourself, including searching and checking out a large repository through a shared folder.</p>
+<h3>For host files shared into the container</h3>
+<p>Bind-mount checks use a project folder on the host’s disk, shared into the VM: the Mac’s internal drive, and the Windows drive (C:) for Docker VMM, WSL 2, and Hyper-V. That’s the one layout every Docker Desktop backend supports, so it compares them like for like.</p>
+<p>On Windows it’s also how most Docker Desktop users work: they run Docker from Windows, not from inside a WSL distro. WSL 2 can also keep code inside a WSL distro’s own Linux file system. It’s much faster that way, and Microsoft and Docker both recommend it for WSL 2. No other backend has that layout, so we didn’t benchmark it. If you already work inside WSL, with your editor running there, WSL 2 remains a good choice.</p>
+<h2>How to enable it</h2>
+<p>With GA, Docker VMM will be the default for new Docker Desktop installs. You can switch to it yourself at any time, and switch back the same way: open Docker Desktop, go to <strong>Settings</strong> &gt; <strong>General</strong> &gt; <strong>Virtual Machine Options</strong>, and choose <strong>Docker VMM</strong>.</p>
+<p>If your organization manages Docker Desktop with Settings Management, you can specify your VMM there.</p>
+<h2>What’s next</h2>
+<p>We will continue working on real-world container performance and sharing updates as we go. Apple’s Virtualization framework, WSL 2, Hyper-V, and QEMU on Linux continue to be supported.</p>
+<p>Our aim is to build on top of this with new capabilities including governance over the VM boundary and visibility of the process activity in the VM.</p>
+<h2>Try it today</h2>
+<p>Update to Docker Desktop 4.101 to get started.</p>
+<p>Noticing a difference? Have ideas for where you’d want us to go next? We’re collecting feedback through in-product responses, our community Slack, and support channels.</p>
+<h2>Benchmark details</h2>
+<p>Each check ran inside a container against Docker VMM and the platform’s existing backend, on the same machine with the same VM allocation. Figures are the median of repeated runs. Lower is better, except for operations per second.</p>
+<p><strong>Mac: MacBook Pro with M5 Max, VM given 18 CPUs and 16 GiB. Apple Virtualization framework compared with Docker VMM.</strong></p>
+<p><strong>Windows: Dell XPS 15, Intel Core i9-13900H, VM given 18 CPUs and 16 GiB. WSL 2 and Hyper-V compared with Docker VMM.</strong></p>
+<p><em>On Windows, the project folder sits on the Windows drive, where Windows editors and tools see it, and is shared into the VM. For WSL 2, Docker recommends keeping code inside the WSL file system, which is faster on that backend.</em></p>

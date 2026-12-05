@@ -1,0 +1,76 @@
+<h2>in-browser LLM router without exposing API keys to every page</h2>
+<p>A forewarning, this is a really long post, but I think you will like it.</p>
+<p>I have a very soft spot for the <code>MessageChannel</code> API. I think it’s magical, and I’ve been building a side-passion project port-authority.dev that aims to showcase some of the patterns for inter-site or inter-frame communication that is enabled by the entangled <code>Port</code> API. It enables some experiences that I think most web developers don’t know, including features like delegated discovery and subsequent communication between two apps that don’t know about each other. During the development of this project it enabled me to answer a problem that I found in “calling apis from the browser shouldn’t mean exposing keys” which highlighted the problem for anyone building a client-side web app that calls a language model, you have to either:</p>
+<ol>
+ <li>Run a backend proxy just to hide a provider API key, which means paying for every visitor’s inference calls, operating a server, and securing a new proxy surface.</li>
+</ol>
+<p>Or</p>
+<ol>
+ <li>Ask visitors to paste their own API key directly into your page (relying on escape hatches like <code>anthropic-dangerous-direct-browser-access</code> or <code>dangerouslyAllowBrowser</code>), at which point every script running on your origin can read the raw key string and exfiltrate it anywhere.</li>
+</ol>
+<p>I don’t think either solution is acceptable.</p>
+<p>Since then, providers have shipped ways to connect a consumer subscription to external software: OpenAI’s partner app program, Anthropic’s third-party app accounts. Those either require the vendor to approve participating partner apps or move the third-party interface inside the vendor’s assistant UI. What I wanted to show is that there is another path which I highlighted in my post and is closer to Web Cryptography’s opaque <code>CryptoKey</code> handles in IndexedDB: a browser-held <code>Subscription</code> or <code>Session</code> that any open website can invoke against my chosen model without reading the key and without a developer-run proxy.</p>
+<p>To test how far <em>existing</em> web primitives can be pushed today, I built the Port Authority AI Router (source on GitHub, live router origin at llmchannel.dev). You save your provider API keys once on <code>llmchannel.dev</code> and on that site only (trust me…). Now, when any other website calls into the router, you see that site’s browser-verified origin in a popup, pick an account and model, and set a request count and day limit. The site receives a <code>MessagePort</code> that streams completions back to your host without ever touching the API key. There is no backend API server and no server-side grant database; the Cloudflare Worker serving the router delivers static HTML and JavaScript only. The fun thing is that using this router, I also built a Pi agent harness, running a tool-calling coding agent loop, workspace tools, and a JavaScript sandbox in the browser with zero API keys anywhere in the page.</p>
+<p>It’s seriously pretty cool.</p>
+<p>You can try both demos below using your own key saved on <code>llmchannel.dev</code> (or Chrome’s built-in <code>LanguageModel</code> if available). This page connects to <code>llmchannel.dev</code> once under <code>aifoc.us</code>, then lends a bounded <code>MessagePort</code> into each embedded frame below so neither frame can access your saved conversations or local files.</p>
+<p>There’s a lot of mechanics happening that I will explain later, but I really want to get the demo to you (note: due to Safari’s lack of support for CSP on workers, it’s barely tested there.)</p>
+<p>The short version: the key is plaintext in JavaScript in only two places, the input field on <code>llmchannel.dev/#add</code> when you first save an account and the call worker while a request is in flight. Every other context holds either ciphertext with a non-extractable <code>CryptoKey</code>, or a <code>MessagePort</code>. To see what a host site holds instead of an API key, start with the single ES module import from the router origin. Most browser AI code already expects the OpenAI Chat Completions shape rather than a bespoke protocol, so the router exposes <code>ai.chat.completions.create()</code> directly over the grant:</p>
+<pre><code>import \{ connect } from "https://llmchannel.dev/router.js";
+
+const ai = await connect();              // embeds hidden frame.html, transfers a MessagePort
+
+button.onclick = async () =&gt; \{
+  if (!ai.ready) await ai.choose();      // opens pick.html popup; requires a user gesture
+  if (!ai.ready) return;                 // user cancelled
+
+  const stream = await ai.chat.completions.create(
+    \{
+      messages: [
+        \{ role: "system", content: "You write short cards." },
+        \{ role: "user", content: "A card for Ada, who passed her exam." },
+      ],
+      stream: true,
+    },
+    \{ signal: controller.signal },
+  );
+
+  for await (const chunk of stream) \{
+    output.textContent += chunk.choices[0]?.delta?.content ?? "";
+  }
+};
+</code></pre>
+<p>When <code>connect()</code> runs, it appends a hidden <code>&lt;iframe&gt;</code> pointing at <code>https://llmchannel.dev/frame.html</code> with <code>allow="language-model"</code> and <code>referrerPolicy="no-referrer"</code>. It creates a <code>MessageChannel</code>, transfers <code>port2</code> into the iframe with <code>targetOrigin</code> pinned to <code>https://llmchannel.dev</code>, and keeps <code>port1</code> for prompts.</p>
+<p>The broader principle here is that one origin can project a familiar, stateful API surface directly into an embedding host over a <code>MessagePort</code>, without handing over credentials or inventing a bespoke <code>postMessage</code> protocol for every app. Rather than building another ad-hoc RPC layer, <code>router.js</code> dynamically loads Hawser, a single-file <code>MessagePort</code> RPC library inspired by Comlink that batches chained calls in one microtask, forwards <code>AbortSignal</code>s, cleans up async iterators via <code>Symbol.dispose</code> and <code>FinalizationRegistry</code>, blocks prototype-chain walks, and raises <code>LinkClosedError</code> when the other context goes away.</p>
+<h2>Can the MessagePort be forged or MITM’d?</h2>
+<p>The first objection any web dev should raise is: the untrusted host page embeds <code>frame.html</code>, creates the initial <code>MessageChannel</code>, and calls <code>window.open()</code> for <code>pick.html</code>. It sits right in the middle of the setup, and it controls its own JavaScript realm before <code>router.js</code> ever loads. What stops a hostile site from monkey-patching <code>MessageChannel</code>, relaying the handshake, planting decoy iframes, forging grants or ports, spoofing another site’s origin, or wiping its request counter?</p>
+<p>Under Client-Side Storage Partitioning, embedding <code>https://llmchannel.dev/frame.html</code> inside another site keys storage by both the top-level site and the embedded origin. Top-level <code>pick.html</code> can read your saved accounts, while hidden <code>frame.html</code> persists across reloads inside the host site but starts with an empty partition.</p>
+<p><code>window.postMessage()</code> is not partitioned, so <code>pick.html</code> can hand a scoped grant straight to <code>frame.html</code>. To prevent the host page from sitting in the middle of that handover, Port Authority splits traffic across two strictly typed channels:</p>
+<table>
+ <thead>
+  <tr>
+   <th>Channel</th>
+   <th>Created by</th>
+   <th>Held by</th>
+   <th>Carries</th>
+  </tr>
+ </thead>
+ <tbody>
+  <tr>
+   <td><strong>Site ↔ Iframe</strong></td>
+   <td>Host site</td>
+   <td>Host site and <code>frame-worker.js</code></td>
+   <td>Prompts and streamed replies</td>
+  </tr>
+  <tr>
+   <td><strong>Popup ↔ Iframe</strong></td>
+   <td>Router popup</td>
+   <td><code>pick.html</code> and <code>frame.html</code></td>
+   <td>Verified host origin, grant, encrypted key copy</td>
+  </tr>
+ </tbody>
+</table>
+<p>The core piece is that any port created or touched by the host page is treated as untrusted. Credentials, grants, encrypted key blobs, and control commands never cross a host-created port.</p>
+<h2>Hardening the key inside the router origin</h2>
+<p>In the router’s account store, each API key sits encrypted in <code>IndexedDB</code> under a per-account, non-extractable 256-bit <code>AES-GCM</code> <code>CryptoKey</code>. When <code>frame.js</code> answers the popup, <code>seal.js</code> creates an ephemeral <code>ECDH</code> <code>P-256</code> key pair and sends only the public key to <code>pick.html</code>. Clicking <strong>Allow</strong> uses Web Crypto <code>unwrapKey()</code> and <code>wrapKey()</code> to re-encrypt the API key directly to the iframe’s ephemeral key without surfacing a plaintext JavaScript string in the popup.</p>
+<p>Because <code>frame.html</code>, <code>pick.html</code>, and <code>frame-worker.js</code> are all served with <code>connect-src 'none'</code>, none of the contexts holding the grant can contact a provider API. Decryption and outbound HTTPS requests move to a separate Dedicated Worker per provider.</p>
+<p>I think this is a pretty fun model, and I was very happy to see it all work without changing the pure channel API and semantics provided by <code>llmchannel.dev</code>. Overall I am very happy with how this turned out and I think it’s an area that we should explore more. What turned out as a passion project has turned into something that might be an interesting way to provide access to secrets and enable more seamless access to 3P APIs without every site requiring access directly.</p>

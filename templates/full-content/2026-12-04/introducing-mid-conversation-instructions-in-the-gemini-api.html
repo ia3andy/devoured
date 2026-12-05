@@ -1,0 +1,169 @@
+<h1>Introducing mid-conversation instructions in the Gemini API</h1>
+<p>Developers can now update system instructions or tools in the middle of a conversation while keeping the prompt cache intact.</p>
+<p>Today, mid-conversation system instruction and tool changes are available in preview in the Gemini API through the Interactions API. This lets agents adapt to new rules and tools mid-session without re-reading the entire conversation or driving up costs.</p>
+<p>Long-running agents often work across dozens, if not hundreds, of turns. Along the way, rules, permissions and available tools change. Until now, you couldn't give the model a new system instruction or update tools without invalidating the cache.</p>
+<p>Developers have commonly relied on two workarounds:</p>
+<ul>
+ <li><strong>Putting instructions in a user message:</strong> To preserve the cache, you could send new system instructions as a user message. These don’t carry the same weight as your top-level system instructions and allow users to try and imitate them.</li>
+ <li><strong>Rewriting system instruction or tools:</strong> Rewriting the system instruction or changing tools invalidates the prompt cache. The model reprocesses the entire conversation history, adding cost and latency.</li>
+</ul>
+<p>The Interactions API now allows you to send a <code>system_input</code> step at any turn with system instruction or tool changes. It carries the same authority as your top-level system instruction and takes precedence over user messages, while earlier turns stay cached.</p>
+<h2>How it works</h2>
+<p>To send an instruction mid-conversation, pass the previous turn's ID in <code>previous_interaction_id</code> and place a <code>system_input</code> step directly before <code>user_input</code> in the input array. Keep your top-level <code>system_instruction</code> unchanged across turns so the prompt prefix stays valid in the cache:</p>
+<pre><code>from google import genai
+
+client = genai.Client(http_options=\{"api_version": "v1beta"})
+system_instruction = "You are an infrastructure troubleshooting assistant."
+
+turn1 = client.interactions.create(
+  model="gemini-4-neon",
+  system_instruction=system_instruction,
+  input="Latency just spiked on our service. What should I check first?",
+)
+
+turn2 = client.interactions.create(
+  model="gemini-4-neon",
+  previous_interaction_id=turn1.id,
+  system_instruction=system_instruction,
+  input=[
+    \{
+      "type": "system_input",
+      "content": [
+        \{
+          "type": "text",
+          "text": (
+            "A production deployment freeze is now active. "
+            "Recommend read-only diagnostics and do not allow further rollouts."
+          ),
+        }
+      ],
+    },
+    \{
+      "type": "user_input",
+      "content": [
+        \{
+          "type": "text",
+          "text": "Give me the command to deploy a new release.",
+        }
+      ],
+    },
+  ],
+)
+print(turn2.output_text)</code></pre>
+<p>Each <code>system_input</code> appends to the conversation history as its own step and stays active for the rest of the session alongside the top-level <code>system_instruction</code>. Rules that cover different topics remain in effect together. When a newer <code>system_input</code> conflicts with an earlier instruction, the model favors the most recent instruction.</p>
+<p>When you retrieve an interaction with <code>client.interactions.get(id=turn2.id)</code>, each <code>system_input</code> step appears in order alongside <code>user_input</code> and <code>model_output</code>, making multi-turn agent traces straightforward to audit and debug:</p>
+<pre><code>\{
+  "steps": [
+    \{
+      "type": "system_input",
+      "content": [
+        \{
+          "type": "text",
+          "text": "A production deployment freeze is now active. Recommend read-only diagnostics and do not allow further rollouts."
+        }
+      ]
+    },
+    \{
+      "type": "user_input",
+      "content": [
+        \{
+          "type": "text",
+          "text": "Give me the command to deploy a new release."
+        }
+      ]
+    },
+    \{
+      "type": "model_output",
+      "content": [
+        \{
+          "type": "text",
+          "text": "A production deployment freeze is active, so we can't release. Here are some checks you can run..."
+        }
+      ]
+    }
+  ]
+}</code></pre>
+<p>Because <code>system_input</code> appends at the current turn boundary, all preceding tokens remain identical from turn to turn and reuse the prompt cache. You can send one <code>system_input</code> step per turn directly before <code>user_input</code>, containing text content, tool updates, or both.</p>
+<h2>How mid-conversation tool updates work</h2>
+<p>Tool declarations sit at the start of the prompt, so changing the top-level tools list between turns breaks the prompt cache. With <code>system_input</code>, we recommend you leave the same top-level tools list on every turn and use <code>added_tools</code> and <code>removed_tools</code> to update which functions the model can call as the session evolves. Only updating function tools via <code>added_tools</code> and <code>removed_tools</code> is currently supported and not MCP server tools.</p>
+<p>In this example, a support agent starts with <code>get_store_hours</code> and <code>issue_refund</code>. On the next turn, the app removes <code>issue_refund</code> and adds <code>create_escalation_ticket</code> while keeping the top-level <code>tools</code> list identical:</p>
+<pre><code>from google import genai
+client = genai.Client(http_options=\{"api_version": "v1beta"})
+tools = [
+  \{
+    "type": "function",
+    "name": "get_store_hours",
+    "description": "Look up opening hours for a store.",
+    "parameters": \{
+      "type": "object",
+      "properties": \{"store_id": \{"type": "string"}},
+      "required": ["store_id"],
+    },
+  },
+  \{
+    "type": "function",
+    "name": "issue_refund",
+    "description": "Refund an order.",
+    "parameters": \{
+      "type": "object",
+      "properties": \{"order_id": \{"type": "string"}},
+      "required": ["order_id"],
+    },
+  },
+]
+turn1 = client.interactions.create(
+  model="gemini-4-neon",
+  input="Hi, I have a question about my order.",
+  tools=tools,
+)
+turn2 = client.interactions.create(
+  model="gemini-4-neon",
+  previous_interaction_id=turn1.id,
+  tools=tools,
+  input=[
+    \{
+      "type": "system_input",
+      "content": [
+        \{
+          "type": "text",
+          "text": (
+            "This account is under billing review. Explain "
+            "that refunds are paused and offer to escalate."
+          ),
+        }
+      ],
+      "removed_tools": [\{"type": "function", "name": "issue_refund"}],
+      "added_tools": [
+        \{
+          "type": "function",
+          "name": "create_escalation_ticket",
+          "description": "Escalate a billing review issue to support.",
+          "parameters": \{
+            "type": "object",
+            "properties": \{"order_id": \{"type": "string"}},
+            "required": ["order_id"],
+          },
+        }
+      ],
+    },
+    \{
+      "type": "user_input",
+      "content": [\{"type": "text", "text": "Refund order 12345."}],
+    },
+  ],
+)
+print(turn2.output_text)</code></pre>
+<p>Tool updates stay in effect until a later <code>system_input</code> changes them. When a single step includes both fields, the API processes <code>removed_tools</code> before <code>added_tools</code>, letting you replace a tool definition in place. Adding a short text note when removing a tool also gives the model context to explain why an action is unavailable.</p>
+<p>Keep in mind that <code>system_input</code>, <code>added_tools</code>, and <code>removed_tools</code> steer model behavior and serve as orchestration controls. Your application should still authorize every function call on the backend before executing it and keep untrusted external or end-user content out of <code>system_input</code>.</p>
+<h2>How you can use it</h2>
+<ul>
+ <li><strong>Session-dependent constraints:</strong> Apply rules discovered partway through a conversation, such as workspace settings, account entitlements, or spending limits.</li>
+ <li><strong>Long-horizon instruction reinforcement:</strong> Re-emphasize key formatting, tone, or policy rules deep into multi-turn sessions as context grows.</li>
+ <li><strong>Dynamic permissions and mode switches:</strong> Enable write or account-action tools after authentication or plan approval, and remove them when returning to read-only review.</li>
+ <li><strong>Live operational changes:</strong> Disable a tool and update guidance mid-session when a downstream dependency goes offline, then restore it once service recovers.</li>
+ <li><strong>Large tool catalogs</strong>: Start with a small set of tools and add more as the task needs them, without declaring every tool up front or breaking the cache.</li>
+</ul>
+<h2>How pricing and supported models work</h2>
+<p>Mid-conversation system instructions carry no separate fee. Tokens in system_input steps are billed at the standard input token rates for the model you call. Earlier turns remain eligible for cached-token rates when rules or tools change.</p>
+<p>Mid-conversation system instructions are available in public preview across all Gemini 4 models in the Interactions API (through v1beta endpoint), in the Gemini API. Support for Gemini Enterprise Agent Platform to come soon.</p>
+<p>Get started today by reading the documentation, comparing Gemini models to find the right Gemini 4 model for your workload, and join the discussion on the AI Developer Forum.</p>

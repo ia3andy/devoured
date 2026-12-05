@@ -1,0 +1,67 @@
+<h1>No, not RSA-2048: The small-order Ed25519 bug that made Sigstore certificates last forever</h1>
+<p>This is another crypto disclosure, though it’s also not the one you were bracing for earlier this week or the one you may be waiting to drop today. If the rumors of the last few days about the labs finally cracking RSA-2048 brought you here, you can take a breath. This isn’t that.</p>
+<p>Even so, it is worth ten minutes of your time, which happens to be how long a Sigstore certificate is supposed to last. This post is about one that never stopped working.</p>
+<p>Using Chainguard Harness, we uncovered a cross-ecosystem cryptographic composition bug in Sigstore that allowed an attacker with a single stolen OIDC token to forge valid signatures indefinitely. Sigstore accepted the identity point of the Ed25519 curve as a valid “public key,” and under that degenerate key, a single fixed 64-byte signature verifies every possible message. When you combine that behavior with how Sigstore handles RFC 3161 timestamps, a single expired 10-minute certificate can keep signing brand-new artifacts forever. We reported the finding on November 22, Sigstore maintainers shipped coordinated fixes across Go, Rust, and Python that very same day, and the public advisory <code>GHSA-2j42-fv92-333f</code> is live today.</p>
+<p>Bugs like this are exactly why proactive offensive AI security matters for critical open source infrastructure. Neither the cryptographic edge case nor the timestamping design was broken on its own, which means traditional single-repository fuzzers and static analyzers miss the interaction completely.</p>
+<h2><strong>What is Sigstore?</strong></h2>
+<p>Sigstore has become the standard open source ecosystem for keyless software signing, replacing long-lived signing keys with short-lived X.509 certificates that last roughly 10 minutes.</p>
+<p>Fulcio, Sigstore’s certificate authority, binds each certificate to an OIDC identity—such as a GitHub Actions workflow or an email address—so a signer can generate an ephemeral key, sign an artifact, and throw the key away. Because verifiers like <code>cosign</code>, <code>sigstore-go</code>, <code>sigstore-rust</code>, and <code>sigstore-python</code> typically inspect those signatures long after the 10-minute window has passed, the trust boundary depends on time evidence (either an RFC 3161 timestamp or a record in the Rekor transparency log) to prove the signature was created while the certificate was valid.</p>
+<p>The entire model rests on the assumption that once that 10-minute window closes and the ephemeral key is gone, nobody can mint new valid signatures under that certificate.</p>
+<h2><strong>How Chainguard Harness found this issue</strong></h2>
+<p>Chainguard Harness runs continuous runtime security testing by building open source projects from source inside isolated microVMs with no network egress or credentials. Our vulnerability scanning harness probes live software with frontier AI, replays every candidate finding in a fresh microVM to prove reproducibility, and routes confirmed issues through human security engineer review before anything goes to upstream maintainers.</p>
+<p>One pattern we see repeatedly is that our harness often discovers vulnerabilities not in the primary application it was pointed at, but in the third-party dependencies underneath it. That is exactly what happened here: we weren’t even aiming at Sigstore. During a roughly $700 overnight hunt using Mythos 5.2, our harness was targeting <code>rattler</code> (the Rust conda package manager) and examining how it verifies required attestations through <code>sigstore-rust</code>.</p>
+<p>Rather than stopping at the <code>rattler</code> boundary, our vulnerability scanning harness followed the flaw straight into Sigstore itself. After filing the initial finding against <code>sigstore-rust</code>, it built and ran the full upstream Sigstore stack locally — Fulcio, Rekor v1, <code>rekor-tiles</code> (Rekor v2), <code>timestamp-authority</code>, <code>cosign</code>, and <code>sigstore-go</code> — using a local trusted root and making zero requests to any public Sigstore infrastructure.</p>
+<p>Before a human engineer even opened the report, our harness had already done the following:</p>
+<ul>
+ <li><strong>Independent verification</strong> — Our harness replayed the entire exploit chain in a clean environment to confirm that the behavior was genuinely reproducible and not a quirk of our local setup.</li>
+ <li><strong>Prototype fix</strong> — Our harness wrote an 11-line validation check in <code>sigstore/sigstore</code> and rebuilt <code>sigstore-go</code>, <code>rekor-tiles</code>, and Fulcio against it to confirm that the neutral key was rejected while honest keys kept working, which we attached to our report as an unreviewed prototype.</li>
+</ul>
+<h2><strong>Summary of upstreamed findings</strong></h2>
+<p>Roughly two to three hours passed between our initial email to <code>security@sigstore.dev</code> and the first merged fix, and the Sigstore maintainers went on to ship coordinated releases across Go, Rust, and Python before the day was over.</p>
+<h2><strong>Deep dive: Small-order Ed25519 keys break Sigstore’s time model</strong></h2>
+<h3><strong>How Chainguard Harness discovered it</strong></h3>
+<p>While probing <code>rattler</code>’s attestation verification boundary, our vulnerability scanning harness examined how <code>sigstore-rust</code> validates Ed25519 leaf certificates and spotted that <code>validate_raw_public_key</code> unconditionally returned <code>Ok(())</code> for any Ed25519 key. Expanding the investigation to the Go reference stack uncovered the exact same validation omission in <code>sigstore/sigstore</code>, where <code>cryptoutils.ValidatePubKey</code> carried the literal comment <code>"Nothing to validate for Ed25519"</code>.</p>
+<pre><code>// Pre-fix Ed25519 validation paths across Go and Rust
+// 1) sigstore/sigstore — cryptoutils.ValidatePubKey
+case ed25519.PublicKey:
+    // Nothing to validate for Ed25519
+    return nil
+
+// 2) sigstore-rust — validate_raw_public_key
+fn validate_raw_public_key(...) -&gt; Result&lt;()&gt; \{
+    // Returned Ok(()) unconditionally for any Ed25519 key
+    Ok(())
+}
+</code></pre>
+<h3><strong>Understanding the threat</strong></h3>
+<p>At its core, this vulnerability turns one stolen CI token, used a single time, into a permanent ability to sign as that identity. Anyone who controls an OIDC identity for a single 10-minute certificate lifetime — whether through a compromised CI job with <code>id-token: write</code>, a malicious pull-request workflow, a leaked token, or a poisoned GitHub Action — can later produce bundles for any payload at any time. <code>cosign</code>, <code>sigstore-go</code>, and <code>sigstore-rust</code> will accept them as legitimately signed while the certificate was active.</p>
+<p>The exploit works because two independent weaknesses combine to defeat the short-lived certificate model:</p>
+<ol>
+ <li><strong>Unchecked small-order Ed25519 keys produce a universal signature:</strong> Ed25519 public keys are points on a curve, and eight of those points have “small order.” The most degenerate of the eight is the neutral (identity) element, encoded as <code>01 00…00</code>. Under that neutral key, the constant 64-byte signature <code>01 00…00 || 00…00</code> satisfies the verification equation for every message in both pure Ed25519 and Ed25519ph without involving a private key at all.</li>
+ <li><strong>Time evidence binds only to the signature, not the payload:</strong> An RFC 3161 timestamp covers only the SHA-256 hash of the signature bytes rather than the payload itself. Under normal circumstances, that design is completely sound, because a cryptographic signature is unique to its payload. Once the signature becomes a universal constant, that assumption collapses: a single timestamp captured during the 10-minute certificate window will “prove” that any future payload was signed inside that same window.</li>
+</ol>
+<pre><code># Degenerate Ed25519 neutral point and its universal 64-byte signature
+Public Key (32 bytes):  01 00 00 ... 00  # Identity element on Ed25519
+Signature R (32 bytes): 01 00 00 ... 00  # Neutral element
+Signature S (32 bytes): 00 00 00 ... 00  # Zero scalar
+Result:                 Verifies for ANY message in Ed25519 and Ed25519ph without a private key.
+</code></pre>
+<h3><strong>How the exploit works</strong></h3>
+<p>We are intentionally withholding the proof-of-concept scripts and forged bundles. At a protocol level, the attack follows five straightforward steps:</p>
+<ol>
+ <li>Obtain one OIDC token for the victim identity a single time.</li>
+ <li>Request a Fulcio certificate for the neutral key (<code>01 00…00</code>), supplying the constant signature (<code>01 00…00 || 00…00</code>) to satisfy proof of possession.</li>
+ <li>Request one RFC 3161 timestamp over <code>SHA-256(constant_signature)</code> while the certificate is still valid.</li>
+ <li>Assemble a bundle for any arbitrary payload after expiry by pairing the constant signature with a fresh Rekor entry and the saved timestamp.</li>
+ <li>Pass the bundle to an unpatched verifier, which accepts it as valid.</li>
+</ol>
+<h3><strong>Validation</strong></h3>
+<p>To prove this wasn’t just a theoretical quirk, we ran an end-to-end simulation in our offline lab after the 10-minute neutral-key certificate had already expired. Using only that expired certificate and the single saved timestamp, we forged three distinct, real-world software supply-chain artifacts — a standalone binary blob, a conda-package DSSE attestation, and an OCI container image — uploaded fresh transparency entries for each to <code>rekor-tiles</code> after expiry, and passed all three to <code>cosign</code>. Every single one verified as legitimately signed by the victim identity during its original 10-minute window.</p>
+<h2><strong>Defense in depth and upgrading</strong></h2>
+<p>There is an encouraging silver lining here. Sigstore’s architecture provided real defense in depth. Because every Fulcio certificate is recorded in a public Certificate Transparency log and every signing event leaves an immutable Rekor entry, we did not have to guess whether an attacker had quietly exploited this bug in the past. This public transparency log makes it trivial to validate that nothing had ever been used here in the wild.</p>
+<p>Even with no evidence of prior exploitation, you should upgrade your verifiers first. Blocking Fulcio from issuing new neutral-key certificates does nothing about any certificates that were already issued, so the verifier update is what actually closes the loophole.</p>
+<p>Because the Go validation logic lives in the shared <code>sigstore/sigstore</code> library, a single module bump fixes issuance in Fulcio, upload in <code>rekor-tiles</code>, and verification in both <code>sigstore-go</code> and <code>cosign</code>.</p>
+<ul>
+ <li><strong>If you operate your own Fulcio or <code>rekor-tiles</code> instance</strong> — You should upgrade right away.</li>
+ <li><strong>If you build or maintain verifiers</strong> — The broader engineering takeaway is that time evidence bound only to a signature, rather than to the underlying content, is only as strong as the signature’s uniqueness, so wherever a log-authenticated timestamp exists, verifiers should require it to fall inside the certificate window.</li>
+</ul>
