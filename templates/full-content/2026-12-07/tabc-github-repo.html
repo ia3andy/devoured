@@ -1,0 +1,155 @@
+<h1>tabc</h1>
+<p><strong>Run containers in a browser tab.</strong></p>
+<p>tabc is an OCI runtime, like runc. Where runc starts your container as a Linux process, tabc starts headless Chromium and boots the container inside a tab, on a Linux kernel compiled to WebAssembly. The tab is the sandbox.</p>
+<pre>$ docker run --rm --runtime tabc --platform linux/arm64 alpine uname -sm
+Linux aarch64</pre>
+<p>tabc needs no Linux underneath, so it works on a Mac or on Windows without a VM. With <code>--open</code> the container runs in a tab of your own browser, and what you type in the tab or in the terminal shows in both:</p>
+<pre>$ tabc run -it --open -p 8123:80 nginx:alpine sh</pre>
+<p>Compose works too, through <code>tocker</code>, tabc's stand-in for the <code>docker</code> command. Every service is started in their own tab:</p>
+<pre>$ tocker compose up</pre>
+<h2>Install</h2>
+<p>With Nix, on Linux or an Apple Silicon Mac:</p>
+<pre>$ nix run github:fzakaria/tabc -- run alpine echo hi
+hi</pre>
+<p>Without Nix, each release has an archive for Linux, for a Mac and for Windows, x86-64 and arm64:</p>
+<pre>$ curl -L https://github.com/fzakaria/tabc/releases/latest/download/tabc-linux-amd64.tar.gz | tar -xz
+$ ./tabc-linux-amd64/tabc run alpine echo hi
+hi</pre>
+<p>On Windows 10 or later, in PowerShell:</p>
+<pre>&gt; curl.exe -LO https://github.com/fzakaria/tabc/releases/latest/download/tabc-windows-amd64.zip
+&gt; tar -xf tabc-windows-amd64.zip
+&gt; .\tabc-windows-amd64\tabc.exe run alpine echo hi
+hi</pre>
+<p>A release's tabc uses the Chrome or Chromium you have installed, and <code>tocker</code> the <code>docker</code> command line you have installed.</p>
+<p>tabc is one file, and <code>tocker</code> is the same file under another name. On Linux the Nix package brings its own Chromium. On a Mac tabc looks for Chrome in <code>/Applications</code>. On Windows tabc looks for Chrome, then Chromium, then Edge, where each installs itself, and <code>tocker</code> is a command file beside <code>tabc.exe</code>. <code>TABC_CHROMIUM</code> names another browser on any of them. With <code>--open</code> the container runs in the browser you already have.</p>
+<p>A volume on Windows (<code>-v C:\work:/work</code>) reads the way a Windows directory reads in a container under Docker: every file is root's, with one mode, and <code>chmod</code> changes nothing.</p>
+<h2>Use</h2>
+<h3>On its own</h3>
+<p>tabc pulls the image and runs it. The flags are the ones you know from <code>docker run</code>.</p>
+<pre>$ tabc run python:3.13-alpine python -c 'print(6 * 7)'
+42
+$ echo hello | tabc run -i alpine tr a-z A-Z
+HELLO
+$ tabc run -p 8080:80 nginx:alpine          # then curl localhost:8080
+$ tabc run -v "$PWD":/work -w /work alpine ls</pre>
+<table>
+ <thead>
+  <tr>
+   <th>flag</th>
+   <th>what it does</th>
+  </tr>
+ </thead>
+ <tbody>
+  <tr>
+   <td><code>-i</code>, <code>-t</code></td>
+   <td>keep stdin open, give the program a terminal</td>
+  </tr>
+  <tr>
+   <td><code>-e</code>, <code>-w</code>, <code>-u</code>, <code>-m</code></td>
+   <td>environment, directory, user, memory</td>
+  </tr>
+  <tr>
+   <td><code>--cpus</code></td>
+   <td>how many CPUs the guest has, 2 is the default</td>
+  </tr>
+  <tr>
+   <td><code>-p host:container</code></td>
+   <td>publish a port, on loopback by default</td>
+  </tr>
+  <tr>
+   <td><code>-v dir:/path[:ro]</code></td>
+   <td>mount a directory, live and writable</td>
+  </tr>
+  <tr>
+   <td><code>--name</code>, <code>--network</code></td>
+   <td>let containers find each other by name</td>
+  </tr>
+  <tr>
+   <td><code>--network-alias</code></td>
+   <td>one more name on the container's networks</td>
+  </tr>
+  <tr>
+   <td><code>--open</code>, <code>--link</code></td>
+   <td>run in your own browser instead of headless</td>
+  </tr>
+ </tbody>
+</table>
+<h3>In your browser</h3>
+<pre>$ tabc run -it --open alpine sh</pre>
+<p>The container opens as a tab you can see, with a terminal in it. Type in the tab or in the terminal you started it from; each shows the other. <code>--link</code> prints the address and waits for you to open it.</p>
+<h3>Save a container, and start from the save</h3>
+<pre>$ tabc run --name api -v "$PWD":/app my-api   # slow to start
+$ tabc park api warm.snap                     # saved; api runs on
+$ tabc restore --name api-2 -p 8081:8080 -v ~/other:/app warm.snap</pre>
+<p><code>tabc park &lt;container&gt; &lt;file&gt;</code> saves the running guest to a file: the program's memory, mid-step. The container runs on, so it can be saved as often as you like; <code>--stop</code> ends it once the file is written. <code>tabc restore &lt;file&gt;</code> starts a new container where the saved one was. The program does not start again. It carries on in the same process, a second or so after the command.</p>
+<p>Told nothing, the new container is the saved one again: same name, ports, networks and volumes. That is a container put to sleep and woken. Told a name, ports, networks or directories for its volumes, it is a copy beside the first, which is how one warm container becomes several.</p>
+<table>
+ <thead>
+  <tr>
+   <th>flag</th>
+   <th>what it does</th>
+  </tr>
+ </thead>
+ <tbody>
+  <tr>
+   <td><code>--name</code>, <code>-p</code></td>
+   <td>the new container's name and ports</td>
+  </tr>
+  <tr>
+   <td><code>--network</code>, <code>--network-alias</code></td>
+   <td>its networks, and its names on them</td>
+  </tr>
+  <tr>
+   <td><code>-v dir:/path</code></td>
+   <td>another directory behind a volume it has</td>
+  </tr>
+  <tr>
+   <td><code>-i</code>, <code>--open</code>, <code>--link</code></td>
+   <td>as for <code>run</code></td>
+  </tr>
+ </tbody>
+</table>
+<p>What the program is comes from the file: the image, the command, the environment, whether it has a terminal, its memory and CPUs. The file holds the program's memory and its environment, secrets included, and is written readable by you alone.</p>
+<p>A copy does not share the first container's connections: sockets that were open when the guest was saved are reset in the copy. Each copy's kernel reseeds its random numbers, but a program that seeded a generator of its own before the save has the same seed in every copy.</p>
+<p><code>tabc park &lt;container&gt;</code> with no file moves a container you have open in a browser tab (<code>--open</code>, <code>--link</code>) to another tab: the guest stops, and the next browser to open its page resumes it.</p>
+<h3>Compose, without a Docker daemon</h3>
+<p>The <code>docker</code> program is only a client: every command is a request to a daemon that remembers which containers exist. A machine without Docker has no such daemon, so tabc includes a minimal one. <code>tocker</code> starts that daemon if it isn't running, then runs the <code>docker</code> client pointed at it, so <code>docker</code> commands work unchanged, Compose included.</p>
+<pre>$ nix run github:fzakaria/tabc#tocker -- run -it alpine sh
+$ tocker compose up
+$ tocker exec -it work-web-1 sh   # a shell beside a running program
+$ tocker --dashboard compose up   # every service as a pane in one page
+$ tocker --stop                   # stop the daemon and its containers</pre>
+<h3>With Docker, as its runtime</h3>
+<p>If you do have Docker, tabc can be the runtime it uses instead of runc. Register it in <code>/etc/docker/daemon.json</code> and restart the daemon:</p>
+<pre>\{ "runtimes": \{ "tabc": \{ "path": "/path/to/tabc" } } }</pre>
+<p>On NixOS that is one line:</p>
+<pre>virtualisation.docker.daemon.settings.runtimes.tabc.path = "$\{tabc}/bin/tabc";</pre>
+<p>Then name it per container:</p>
+<pre>$ docker run --rm -it --runtime tabc --platform linux/arm64 debian bash</pre>
+<p><code>docker exec</code> works on a container started this way, as it does on any other.</p>
+<p>For Compose the runtime is a line on each service, not a flag to <code>docker compose up</code>:</p>
+<pre>services:
+  web:
+    image: python:3.13-alpine
+    runtime: tabc
+    platform: linux/arm64</pre>
+<p>Docker's networks, <code>-p</code> and volumes then work as they do with runc. Podman needs no setup:</p>
+<pre>$ podman run --rm --runtime /path/to/tabc --platform linux/arm64 alpine echo hi</pre>
+<h2>How it works</h2>
+<ol>
+ <li>The engine, Docker or Podman, calls <code>tabc create</code> as it would call runc.</li>
+ <li>tabc starts a supervisor, and the supervisor starts headless Chromium with a fresh profile on a page it serves from loopback.</li>
+ <li>The page boots unkernel, a Linux kernel built for WebAssembly that runs aarch64 programs.</li>
+ <li>The guest mounts the image. Every file it opens is a request back to the supervisor, which reads it from the bundle or straight out of the image's layers, so the image is never unpacked.</li>
+ <li><code>tabc start</code> runs your program in the guest. Its input and output travel over a WebSocket to the supervisor. So does every network connection the program makes; the supervisor opens each one from inside the container's network namespace.</li>
+ <li>For inbound connections, the supervisor listens on the ports the program opens and carries each connection into the tab.</li>
+</ol>
+<h2>Hacking</h2>
+<pre>$ nix build                # the runtime, one file
+$ nix flake check          # unit tests, and containers in a real Chromium
+$ nix build .#tabc-darwin  # a Mac binary, built on Linux
+$ nix fmt                  # before committing</pre>
+<h2>Credits</h2>
+<p>unkernel by Pooya Parsa does the hard part: Linux as a WebAssembly module, and the SDK that boots it.</p>
+<h2>License</h2>
+<p>MIT, please see LICENSE. unkernel's kernel is GPL-2.0.</p>
