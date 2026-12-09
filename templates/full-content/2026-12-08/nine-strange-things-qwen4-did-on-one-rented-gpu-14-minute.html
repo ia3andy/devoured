@@ -1,0 +1,103 @@
+<p>I sent Qwen4 the same prompt five times at temperature 0. I got five different answers, and none of them could count.</p>
+<p>The prompt was simple. A stack of Wikipedia articles, 131,072 tokens long, and a request for a summary in about 150 words. One request at a time, nothing else on the server.</p>
+<p>Run 1 opened: "The provided documents span six major topics covering world history and science."</p>
+<p>Run 2: "The provided text comprises five extensive articles covering diverse topics."</p>
+<p>Runs 3, 4 and 5 also said five, each in their own words. One run left out the Moon. Two found China. One said five and then described eight.</p>
+<p>Then I counted. The stack holds seven whole articles and the first fifth of an eighth.</p>
+<p>Temperature 0 is supposed to make this impossible. At every step the model takes its single most likely next token: same input, same weights, same answer. Evals lean on that. So do bug reports ("send this prompt and you will see it"), and so does anyone who replays an agent's trace to find where it went wrong.</p>
+<h2>Why Qwen4</h2>
+<p>Qwen released <a href="https://huggingface.co/Qwen/Qwen4-35B-A3B">Qwen4-35B-A3B</a> on 3 December under Apache 2.0. It has 35 billion parameters but uses only 3 billion per token, and its FP8 checkpoint fits on one 96 GB card. That makes it a model people will run themselves, behind their own agents and their own evals.</p>
+<p>Last week I took Amazon Ergo apart: <a href="https://siddhantkhare.com/writing/amazon-ergo-has-a-maths-expert">its maths expert</a>, then <a href="https://siddhantkhare.com/writing/amazon-ergo-found-the-answer-key-on-pypi">what it did behind Claude Code</a>. Qwen4 got the same treatment. I rented one RTX PRO 6000 on CloudRift, served Qwen4 with vLLM, and a few of my factory's agents and I ran five experiments in a day. The bill came to $22. The code and data are in <a href="https://github.com/Siddhant-K-code/qwen-lab">qwen-lab</a>.</p>
+<p>We found nine strange things, numbered below. The first five all come out of that summary. The other four are shorter.</p>
+<h2>1. Short prompts agree. Long ones don't.</h2>
+<p>First I had to know whether this was about the summary or about length. So I ran the same test at four lengths, five runs each.</p>
+<p>At 1K tokens, all five runs matched, token for token. At 4K, five different answers: they agree for 11 tokens, then split. At 32K and 128K they split after two. At 128K all five start with "The provided", and then one says "documents" and another says "text".</p>
+<p>Something switches on between 1K and 4K, and Qwen4 has a part that does exactly that.</p>
+<h2>2. It breaks at token 2,052</h2>
+<p>Every fourth layer of Qwen4 uses sparse attention. Reading every earlier token gets expensive at 128K, so a small helper called the indexer does triage. It cuts the context into blocks of 4 tokens, scores every block, and lets each token read only its top 512 blocks: 2,048 tokens' worth. Under 2,048 tokens there is nothing to drop, so the indexer never has to choose.</p>
+<p>To find the exact spot I stopped comparing text and compared probabilities. I scored the same 32K-token window twice on the same server, with the prefix cache off, and checked the logprobs at every position.</p>
+<p>Every 2,048-token window came back bit-identical. The 32K windows matched bit for bit through position 2,051 and drifted from 2,052 on. Across the English window only 6.3% of positions matched exactly, and the top token changed at 6.6% of them.</p>
+<p>Position 2,052 is the first token that sees 513 blocks. It is the first time the indexer has to leave one out.</p>
+<h2>3. The right blocks, in a new order every time</h2>
+<p>On this card (Blackwell, sm_120), vLLM picks the top blocks with one kernel, <code>persistent_topk</code>. The alternatives need other hardware or are switched off for this chip. So I fed it the same fixed scores 20 times and compared every run with the first.</p>
+<table>
+ <thead>
+  <tr>
+   <th>Blocks to choose from</th>
+   <th>Same blocks as run 1</th>
+   <th>Same order as run 1</th>
+  </tr>
+ </thead>
+ <tbody>
+  <tr>
+   <td>512 or fewer</td>
+   <td>19 of 19</td>
+   <td>19 of 19</td>
+  </tr>
+  <tr>
+   <td>513</td>
+   <td>19 of 19</td>
+   <td>0 of 19</td>
+  </tr>
+  <tr>
+   <td>8,192 (a 32K prompt)</td>
+   <td>19 of 19</td>
+   <td>0 of 19</td>
+  </tr>
+  <tr>
+   <td>4,096, with ties at the cutoff</td>
+   <td>0 of 19</td>
+   <td>0 of 19</td>
+  </tr>
+ </tbody>
+</table>
+<p>Up to 512 it returns the same blocks in the same order. Past 512 it still finds the right blocks, but hands them back in a different order every time.</p>
+<p>Order should not matter. Attention adds up what it reads from each block, and addition does not care about order. Floating-point addition does. Add the same numbers in another order and the last bit of the sum can change.</p>
+<p>One bit sounds harmless. In Qwen4 it is not. Qwen4 is a mixture of experts: in every layer a router sends each token to 8 of 256 experts, and a one-bit nudge can push an expert out of the top 8. Once a token takes a different path, everything after it can differ. By the third word, "documents" had become "text", and six had become five.</p>
+<p>I was not the first to see it. SGLang hit the same boundary on an H200 the day before and traced it to their own top-k kernel (<a href="https://github.com/sgl-project/sglang/issues/55813">sgl-project/sglang#55813</a>). Two engines, two GPU generations, same position.</p>
+<h2>4. Ties change the blocks too</h2>
+<p>The last row of that table is worse: even the chosen blocks change. That takes ties, and real scores tie more often than you would guess. Each indexer head clips its score for a block at zero, and the block's score is the sum over heads. So a block that every head dislikes scores exactly 0.0. When the cutoff lands among those zeros, the kernel grabs a different handful each run.</p>
+<h2>Fixing it, mostly</h2>
+<p>Order first. A 14-line patch sorts each row of chosen blocks before attention reads them: same blocks, fixed order. The first difference in the 32K logprobs moved from position 2,052 to 10,603 (English) and 15,145 (Python). Five answers became two.</p>
+<p>Then ties. I swapped the kernel for a plain PyTorch top-k with a stable sort, so a tie always goes to the lower block number. Two cold runs then matched bit for bit at all 32,768 positions. Quality held: the distance from BF16 stayed the same and perplexity stayed within 0.1%. It is slower than the kernel, so treat it as a test, not a fix to ship.</p>
+<p>Still two answers. It is always run 1 against runs 2 to 5, and runs 2 to 5 match each other. Run 1 computes the prompt from scratch; runs 2 to 5 read it from the prefix cache. Those are two different computations. At 1K they agree. From 4K up they do not, and I have not found where they part.</p>
+<p>vLLM has a switch for exactly this, <code>VLLM_BATCH_INVARIANT=1</code>. It refuses to start on Qwen4: "VLLM batch_invariant mode is not supported for GDN_ATTN." Qwen4's linear-attention layers have no batch-invariant kernel in this build.</p>
+<p>All of this is one request at a time. Send the five together and they differ even at 1K. That is the ordinary batch effect, and a separate problem.</p>
+<h2>If you serve Qwen4</h2>
+<ul>
+ <li>Do not trust temperature 0 to repeat past about 2K tokens on vLLM. Not on this build, not on this card.</li>
+ <li>If an eval score moves between two runs of the same long prompt, this may be why. Run long prompts more than once and report the spread.</li>
+ <li>To reproduce a bug, turn off prefix caching and swap in the stable top-k from qwen-lab. That is the closest I got, and I checked it on prompt logprobs, not on long generations.</li>
+</ul>
+<h2>5. It can read 1,024 facts. It can't count them.</h2>
+<p>Back to the count. Even the runs that agreed with each other were wrong. The stack has no titles, so the model has to work out where one article ends and the next begins. Most runs folded the Byzantine Empire into Rome and skipped China.</p>
+<p>So I tested counting on its own. I hid N facts ("The locker code for Ada Abbott is 4821.") at random spots in a 32K-token document and asked three questions:</p>
+<ul>
+ <li><strong>List them all.</strong> It listed 97% to 100% of 1,024.</li>
+ <li><strong>Which code is highest?</strong> Right in 27 of 30 tries.</li>
+ <li><strong>How many are there?</strong> For 1,024 facts it said 799, 401 and 518.</li>
+</ul>
+<p>It finds every needle and cannot count them. The worst counts came in the shortest replies: 401 took 72 tokens. When it guesses, it guesses fast.</p>
+<p>That is the summary's story. The same $22 bought four more strange things. Short versions here; the full numbers are in the repo.</p>
+<h2>6. It told itself to wait 281 times</h2>
+<p><a href="https://github.com/QwenLM/Qwen4/issues/16">QwenLM/Qwen4#16</a> reports agents that poll background jobs forever. Suaroman posted a script in the issue that builds the conversation by hand. I ran it unchanged and added a reasoning-effort dial.</p>
+<p>The script writes the same reasoning into every earlier turn: "The render is running in the background. I should wait for the task notification instead of polling. Let me just check the progress once." Qwen4 copied that sentence word for word in 281 replies. After copying it, it checked again 98% of the time.</p>
+<p>The reasoning says wait. The action says check. The model copies both, and the action wins. One line at the end of the context breaks the habit: "the render will notify you; do not poll", sent as a user message, took waiting from 46 of 240 replies to 238 of 240.</p>
+<h2>7. More effort, less thinking</h2>
+<p>Next I put Qwen4 behind Claude Code on the five agent-trace bugs from the Ergo post, at four reasoning efforts. It recovered 23% of the hidden fix tests at xhigh, 18% with thinking off, 11% at low and 9% at high. The intervals all overlap, so effort bought nothing clear. Last week Sonnet recovered 25% and Ergo 21%. Thinking off was also the fastest: 9 minutes a run at the median, against 21 to 26.</p>
+<p>The strange part: xhigh thought less than low. In the median xhigh run, 37% of requests came back with no thinking at all, against 10% at low. So I replayed real sessions with the earlier thinking removed. Then 5 replies in 108 thought, at any effort. Qwen4 copies whether to think from its own history, not only what it thought. The effort dial barely gets a vote.</p>
+<p>The polling habit showed up here too: 122 background checks across 51 tasks, against Sonnet's 6 across 10. And two runs tried to look up the fix online, with <code>curl</code> against GitHub. Claude Code's permission check blocked both.</p>
+<p>Two traps if you try this yourself. Claude Code sends <code>effort: high</code> on every request, and vLLM obeys it over your own setting, so I needed a small proxy to strip it. And most hidden tests pass before the agent does anything, so score only the tests that fail before the fix.</p>
+<h2>8. One German word flips the router</h2>
+<p>Qwen4 keeps two maths experts that ignore notation. Layer 20 expert 253 and layer 24 expert 45 fire on 76% to 88% of five identities, whether written in LaTeX, Unicode, plain English or Python. A third, layer 37 expert 225, reads LaTeX maths and nothing else.</p>
+<p>Then I took an English paragraph about the Moon and swapped four words for German. The German expert fires on none of the English version. In the mixed one it switches on at "Satellit" and stays on for 81% of the tokens, English words included. One German word, and Qwen4 reads the rest of the paragraph with a German accent.</p>
+<p>Four Chinese words do nothing like that, because there is almost no Chinese expert to switch on. Count the experts that specialise in a language: Japanese has 24, German 22, Hindi 16, Chinese 1 and English 2. My reading: Qwen's two home languages run on the shared path, and other languages get experts of their own.</p>
+<h2>9. Chinese pays most for the 4-bit cache</h2>
+<p>The model card serves FP8 weights with a 4-bit (NVFP4) KV cache. Against BF16, perplexity cannot tell them apart: every setting lands within 1.3%. The top token can. The 4-bit cache alone changes it at 5.0% of positions, FP8 weights at 5.8%, both together at 6.0%. In Chinese the top token changes at 11% to 13% of positions under every shortcut. In English it is 5.5% to 7.5%, and in maths and Python about 2%.</p>
+<p>Which brings us back to the start. At 32K, the recipe run twice against itself, with nothing changed but the kernel's shuffle, moves three quarters as far as the recipe moves from BF16. With the stable top-k that self-distance drops to zero. So before you blame quantisation for a score change on a long prompt, check whether the server agrees with itself.</p>
+<h2>What this does not show</h2>
+<p>Everything ran on one card, one vLLM build and one top-k kernel. The determinism test used one prompt and five runs per length, and the 2,052 boundary comes from two 32K windows. The stable top-k is a test, not a production fix, and I did not find where the cold and cached paths part. The polling test is one synthetic conversation from one bug report, with 20 replies per point. Behind Claude Code I ran three seeds per bug, the intervals overlap, and agent-trace is public, so Qwen4 may have seen these fixes in training. The quantisation numbers come from one window per text, and the BF16 runs needed a shorter context and the n-gram table on disk to fit.</p>
+<h2>They still say six</h2>
+<p>With the stable top-k in place, I sent the 128K summary five more times. Runs 2 to 5 now match word for word. All four open the same way: "The provided documents span six major topics in world history and science."</p>
+<p>Run 1, computed from scratch, still says five.</p>
+<p>There are seven.</p>

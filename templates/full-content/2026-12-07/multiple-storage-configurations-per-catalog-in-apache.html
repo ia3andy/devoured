@@ -1,0 +1,113 @@
+<h2>Multiple Storage Configurations per Catalog in Apache Polaris: Named Configs, Namespace Mappings and Staged Creates</h2>
+<p>Apache Polaris gives each catalog one storage configuration today. A proposal discussed on Nov 24, 2026 adds named, immutable storage configurations per catalog. Namespace or table mappings choose between them, and a polaris.storage-configuration table property lets Spark pick one without Polaris-specific calls. Nothing is implemented yet, and it ships behind a flag.</p>
+<p>Every Polaris catalog has a <code>storageConfigInfo</code>. It says which storage system the catalog uses, which locations are allowed, and which cloud identity Polaris assumes when it vends credentials to engines. One catalog, one configuration. For a lot of deployments, that’s enough.</p>
+<p>It stops being enough when a catalog’s tables don’t all live in the same place. Hot tables sit in one bucket and archives in another. EU customer data sits in a European region, US data in a US region. A data product team brings its own bucket and its own IAM role. Today, each of those cases pushes you toward more catalogs, splitting tables that belong together just because their storage differs.</p>
+<p>On November 24, 2026, Srinivas Rishindra posted a detailed design to the Polaris dev list for multiple storage configurations per catalog. It came at the request of Dmitri Bourlatchkov, who asked for a concrete implementation plan. The specification lives in PR #5943. This article walks through the design, why it’s shaped the way it is, and the open questions still being argued.</p>
+<h2>How Storage Works in Polaris Today</h2>
+<p>Polaris is an Apache Iceberg REST catalog. It doesn’t just track table metadata locations. It also controls access to the storage underneath, through credential vending.</p>
+<p>When an engine loads a table, Polaris checks that the principal is allowed to read it, then generates short-lived storage credentials scoped to that table’s location. On AWS, that means assuming an IAM role and minting a session with a policy limited to the table’s path. The engine reads and writes data files with those credentials. It never holds long-lived storage keys.</p>
+<p>All of that runs from the catalog’s storage configuration. Here’s how a catalog is defined today through the Polaris management API:</p>
+<pre><code>\{
+  "catalog": \{
+    "name": "analytics",
+    "type": "INTERNAL",
+    "properties": \{
+      "default-base-location": "s3://acme-lake-prod/analytics"
+    },
+    "storageConfigInfo": \{
+      "storageType": "S3",
+      "allowedLocations": ["s3://acme-lake-prod/analytics"],
+      "roleArn": "arn:aws:iam::123456789012:role/polaris-analytics"
+    }
+  }
+}</code></pre>
+<p><code>type: INTERNAL</code> means Polaris owns the catalog’s metadata, as opposed to an external catalog it federates to. <code>default-base-location</code> is where new tables land when no location is given. <code>storageConfigInfo</code> names the storage type, the locations tables are allowed to use, and the IAM role Polaris assumes to vend credentials. Every table in the catalog uses that one role and must live under those allowed locations.</p>
+<h2>The Problems Multiple Configurations Solve</h2>
+<p>Here are the use cases the design should be tested against. They come up constantly in multi-team lakehouses.</p>
+<p><strong>Storage tiering.</strong> Hot data in a standard bucket, cold data in a bucket with cheaper storage classes and different lifecycle rules. Same catalog, same namespaces, different storage.</p>
+<p><strong>Data residency.</strong> Tables with EU personal data must stay in EU regions. Tables with US data stay in the US. A single catalog with a single role can’t enforce that per table.</p>
+<p><strong>Team-owned buckets.</strong> A data product team owns its bucket, its encryption keys, and its IAM role, and wants its tables in the shared catalog for discovery and governance.</p>
+<p><strong>Role rotation and blast radius.</strong> One role for an entire catalog means one role compromise exposes every table. Separate roles per configuration shrink the blast radius.</p>
+<p><strong>Migrations.</strong> Moving tables from one bucket to another, a namespace at a time, needs two storage configurations to coexist during the move.</p>
+<h2>The Model: Named Configurations and Mappings</h2>
+<p>The design introduces three concepts.</p>
+<p><strong>Storage configuration.</strong> A named, immutable entity inside a catalog. The catalog’s existing <code>storageConfigInfo</code> stays as the default. Immutability matters. To change a configuration, you create a new one and move mappings, which means a configuration referenced by a table never changes under it.</p>
+<p><strong>Storage mapping.</strong> A record saying “the namespace or table with this fully qualified name uses this storage configuration.” Mappings are keyed by name, so an admin can create one before the target exists.</p>
+<p><strong>Snapshot.</strong> An ordinary immutable storage configuration that Polaris creates from the catalog’s current default. It captures what the default was at a moment in time.</p>
+<h2>How Mappings Resolve</h2>
+<p><strong>Tables and views always have a mapping.</strong> If an admin mapped the table’s name explicitly, that’s the mapping. Otherwise, Polaris records an automatic mapping when the table is created. The automatic mapping points to the nearest enclosing namespace’s mapping. If no enclosing namespace has one, it points to a snapshot of the catalog default.</p>
+<p><strong>Namespaces have only explicit mappings.</strong> A namespace gets a mapping only if an admin creates one. A namespace mapping sets the default for objects created inside it afterward, including tables, views, and child namespaces.</p>
+<p>Resolution at table load is simple. Polaris reads the table’s mapping, loads the storage configuration by ID, and uses it for location checks and credential vending.</p>
+<h2>Why Tables Record Their Configuration</h2>
+<p>Recording the mapping at creation freezes the decision. The table keeps the configuration it was created with until someone changes its mapping on purpose. That also makes storage visible.</p>
+<h2>Creating Tables on a Configuration</h2>
+<ol>
+ <li>One query fetches the explicit mapping for the table’s name and those of its enclosing namespaces. The nearest wins. Otherwise the table gets a snapshot of the default.</li>
+ <li>Polaris checks the requested location against that configuration and writes the mapping record first.</li>
+ <li>It writes the first metadata file using that configuration’s credentials, creates the table entity, and returns credentials to the client.</li>
+ <li>If the metadata write or the entity create fails, the record is removed.</li>
+</ol>
+<h2>The Table Property Path</h2>
+<p>The design adds a table property: <code>polaris.storage-configuration</code>. A client sets it on the create request, and Polaris treats it like the dedicated endpoint, with the same authorization.</p>
+<pre><code>CREATE TABLE lake.archive.orders_2019
+TBLPROPERTIES ('polaris.storage-configuration' = 'cold-tier')
+AS SELECT * FROM lake.sales.orders WHERE order_year = 2019;</code></pre>
+<h2>Staged Creates and CTAS</h2>
+<p>A staged create is how engines implement atomic <code>CREATE TABLE AS SELECT</code>. The engine asks the catalog to stage a table, writes data files, then commits the table and its first snapshot together. The design records the choice keyed by the table’s UUID in the staged metadata. At commit, the Java client sends that UUID back through an <code>AssignUUID</code> update.</p>
+<h2>Authorization</h2>
+<ul>
+ <li><strong>Creating or removing a mapping</strong> requires a privilege on the storage configuration and on the parent namespace.</li>
+ <li><strong>A plain table create</strong> needs only the normal create privilege.</li>
+ <li><strong>The create-on-configuration endpoint and the table property</strong> require both privileges.</li>
+</ul>
+<h2>The Open Questions</h2>
+<p><strong>Should dropping a table remove its explicit mapping?</strong></p>
+<p><strong>Should snapshots be reused while the default is unchanged?</strong></p>
+<p><strong>Is a staging record with no expiry and no abort acceptable?</strong></p>
+<p><strong>Should tables on the default get a snapshot, or no mapping?</strong></p>
+<h2>Comparing the Options for Mixed Storage</h2>
+<table>
+ <thead>
+  <tr>
+   <th>Approach</th>
+   <th>Tables stay in one catalog</th>
+   <th>Least-privilege roles per storage</th>
+   <th>Standard engines choose storage</th>
+   <th>Operational overhead</th>
+  </tr>
+ </thead>
+ <tbody>
+  <tr>
+   <td>One catalog, one widened role</td>
+   <td>Yes</td>
+   <td>No</td>
+   <td>No</td>
+   <td>Low</td>
+  </tr>
+  <tr>
+   <td>One catalog per storage target</td>
+   <td>No</td>
+   <td>Yes</td>
+   <td>Yes</td>
+   <td>Medium</td>
+  </tr>
+  <tr>
+   <td>Proposed named configurations and mappings</td>
+   <td>Yes</td>
+   <td>Yes</td>
+   <td>Yes</td>
+   <td>Medium</td>
+  </tr>
+ </tbody>
+</table>
+<h2>Planning for It Today</h2>
+<ol>
+ <li><strong>Inventory why you have multiple catalogs.</strong></li>
+ <li><strong>Name your storage tiers.</strong></li>
+ <li><strong>Map namespaces to storage on paper.</strong></li>
+ <li><strong>Check your engines’ staged create behavior.</strong></li>
+ <li><strong>Plan role rotation per configuration.</strong></li>
+ <li><strong>Decide your flag policy.</strong></li>
+</ol>
+<h2>Conclusion</h2>
+<p>The November 24 design gives Polaris named, immutable storage configurations, explicit and automatic mappings that pin each table to its storage, a table property that lets standard engines choose storage at create time, and careful handling of staged creates, renames, and drops.</p>

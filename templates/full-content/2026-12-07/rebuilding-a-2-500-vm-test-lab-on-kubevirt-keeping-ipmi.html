@@ -1,2 +1,250 @@
-<p>Full article content is not available for inline reading.</p>
-<p><a href="https://www.cncf.io/blog/2026/12/03/rebuilding-2500-vm-test-lab-on-kubevirt/">Read the original article &rarr;</a></p>
+<p>One of <a href="https://github.com/kubevirtbmc/kubevirtbmc/blob/main/ADOPTERS.md">KubeVirtBMC’s adopters</a> rebuilt its 2,500-VM test lab on CNCF projects: Kubernetes as the platform, KubeVirt to run the VMs, and Metal3 to provision and manage them over IPMI, with cert-manager and Helm handling certificates and installs. Two open source projects outside the CNCF completed the stack: KubeVirtBMC gave every VM a virtual BMC, Forklift migrated the VMs from the existing vSphere environment.</p>
+<p>In our previous CNCF Blog, <a href="https://www.cncf.io/blog/2026/09/02/metal3-meets-kubevirtbmc-provisioning-kubevirt-vms-like-bare-metal/">Metal3 Meets KubeVirtBMC: Provisioning KubeVirt VMs Like Bare Metal</a>, we showed how Metal3 can manage KubeVirt virtual machines through KubeVirtBMC exactly as if they were physical servers. Here we follow this adopter as it took that same pattern into production, migrating in-place and batch-by-batch.</p>
+<p>A large engineering organization running about 10 team-owned vSphere clusters (about 300 hosts and about 2,500 test VMs) decided to consolidate its test lab onto Kubernetes, so test VMs and cloud native workloads run on one platform. Its deployment and end-to-end tests relied on vSphere plus VirtualBMC, so test VMs could be provisioned and managed over IPMI like physical servers. The goal was to move every VM to KubeVirt without changing how those tests talk to their machines.</p>
+<table>
+ <thead>
+  <tr>
+   <th>At a glance</th>
+   <th>Before</th>
+   <th>After</th>
+  </tr>
+ </thead>
+ <tbody>
+  <tr>
+   <td>Virtualization platform</td>
+   <td>vSphere, about 10 team-owned clusters</td>
+   <td>KubeVirt on Kubernetes</td>
+  </tr>
+  <tr>
+   <td>Scale</td>
+   <td>About 300 hosts, about 2,500 test VMs</td>
+   <td>Same hosts, VMs migrated in place in batches</td>
+  </tr>
+  <tr>
+   <td>Out-of-band management</td>
+   <td>VirtualBMC for vSphere</td>
+   <td>KubeVirtBMC</td>
+  </tr>
+  <tr>
+   <td>Provisioning stack</td>
+   <td>Metal3 (Ironic) over IPMI</td>
+   <td>Metal3 (Ironic) over IPMI, unchanged</td>
+  </tr>
+  <tr>
+   <td>Migration tool</td>
+   <td>None</td>
+   <td>Forklift</td>
+  </tr>
+ </tbody>
+</table>
+<p><em>Note: The adopter asked to remain unnamed. All numbers in this post are from its real environment.</em></p>
+<p>This post covers the architecture, the in-place rollout plan, deployment steps, the Forklift migration practice, guest OS troubleshooting, and how the team accepted each cutover.</p>
+<h2>Migration Is About More Than Booting VMs</h2>
+<p>Moving compute, storage, and networking from vSphere to KubeVirt is the visible part of the job. The out-of-band management path is the part that is easy to overlook.</p>
+<p>In the original environment, VirtualBMC for vSphere translated IPMI commands into vCenter operations. Metal3 (Ironic) managed these VMs through BareMetalHost (BMH) resources, so it could power them on and off and set boot devices just as it would for physical servers.</p>
+<p>If a migration moves only VMs and disks, every existing BMH loses its working BMC endpoint. KubeVirtBMC fills that gap. It is a Kubernetes operator that exposes IPMI and Redfish endpoints for KubeVirt VMs and translates each request into KubeVirt API operations. This adopter used its IPMI lanplus support.</p>
+<p>A complete migration, therefore, has to answer two questions:</p>
+<ol>
+ <li>How do we move the workloads?</li>
+ <li>How do we keep every BMH management endpoint working?</li>
+</ol>
+<p>The team decoupled the two. Forklift migrates VMs and disks, while KubeVirtBMC recreates a virtual BMC for each VM at the destination. This allowed batch-by-batch cutover, and it brought BMC creation, auditing, and lifecycle management into the declarative Kubernetes resource model.</p>
+<h2>Equivalent Roles: VirtualBMC and KubeVirtBMC</h2>
+<p>The key idea is simple: VirtualBMC and KubeVirtBMC play the same role, exposing an IPMI BMC for each VM. The backend control plane changes, while the upstream management practice stays the same.</p>
+<table>
+ <thead>
+  <tr>
+   <th>Dimension</th>
+   <th>Before: VirtualBMC + vSphere</th>
+   <th>After: KubeVirtBMC + KubeVirt</th>
+  </tr>
+ </thead>
+ <tbody>
+  <tr>
+   <td>Managed object</td>
+   <td>vSphere VM</td>
+   <td>KubeVirt VirtualMachine</td>
+  </tr>
+  <tr>
+   <td>BMC translation target</td>
+   <td>vCenter API</td>
+   <td>Kubernetes and KubeVirt API</td>
+  </tr>
+  <tr>
+   <td>Protocol used by Metal3</td>
+   <td>IPMI lanplus</td>
+   <td>IPMI lanplus (Redfish also available)</td>
+  </tr>
+  <tr>
+   <td>How a BMC is created</td>
+   <td>Imperative CLI on a VirtualBMC host</td>
+   <td>Declarative VirtualMachineBMC resource</td>
+  </tr>
+  <tr>
+   <td>Where the BMC runs</td>
+   <td>A long-lived VirtualBMC process</td>
+   <td>A pod and Service per VM, managed by the operator</td>
+  </tr>
+  <tr>
+   <td>Credentials</td>
+   <td>Stored in VirtualBMC configuration</td>
+   <td>Kubernetes Secret referenced by the resource</td>
+  </tr>
+  <tr>
+   <td>Audit and lifecycle</td>
+   <td>Host-level logs and scripts</td>
+   <td>Kubernetes API, RBAC, and GitOps history</td>
+  </tr>
+  <tr>
+   <td>Metal3 BMH change needed</td>
+   <td>None</td>
+   <td>Only the BMC address and credentials</td>
+  </tr>
+ </tbody>
+</table>
+<p><em>Note: “Equivalent” here means the same external management model and core usage. It does not mean identical internals, complete IPMI command coverage, or feature parity. Validate the exact IPMI command set your tooling uses before go-live. The supported commands are listed in the KubeVirtBMC IPMI Guide.</em></p>
+<h2>Architecture and Deployment</h2>
+<p>The target architecture has five core parts. Kubernetes provides the unified control plane, KubeVirt hosts the VMs, the CDI and CSI storage path handles disk data, Forklift performs the migration, and KubeVirtBMC exposes an IPMI lanplus endpoint for each target VM through a NodePort Service. Metal3 (Ironic) keeps managing the machines through the same BMHs; only what sits behind each BMC address changes.</p>
+<ol>
+ <li>Forklift creates the VM, and CDI imports its disks as DataVolumes.</li>
+ <li>You apply a Secret and a VirtualMachineBMC for the VM, by kubectl or GitOps.</li>
+ <li>The KubeVirtBMC controller creates a virtbmc pod and Service for that VM.</li>
+ <li>Metal3 (Ironic) sends IPMI lanplus commands to the Service on port 623.</li>
+ <li>The virtbmc pod turns each command into a KubeVirt API call.</li>
+ <li>KubeVirt starts, stops or reboots the VM, or changes its boot device.</li>
+</ol>
+<p>Webhook certificates for KubeVirtBMC are issued by cert-manager, and Helm installs both charts.</p>
+<h3>Implementation sequence: an in-place, rolling migration</h3>
+<table>
+ <thead>
+  <tr>
+   <th>Phase</th>
+   <th>Key activities</th>
+   <th>Completion criteria</th>
+  </tr>
+ </thead>
+ <tbody>
+  <tr>
+   <td>1. Free initial capacity</td>
+   <td>Remove the first group of physical servers from the vSphere cluster to free resources for bootstrapping the target environment</td>
+   <td>Released nodes are available, and the remaining vSphere capacity still meets workload needs</td>
+  </tr>
+  <tr>
+   <td>2. Target bootstrap</td>
+   <td>Deploy Kubernetes on the released nodes, then install KubeVirt, CDI, Forklift, and KubeVirtBMC</td>
+   <td>Test VMs pass validation of the IPMI lanplus, NodePort, and BMH path</td>
+  </tr>
+  <tr>
+   <td>3. Pilot migration</td>
+   <td>Create a Forklift migration plan with a set of representative VMs</td>
+   <td>Operating systems, drivers, networking, and workloads all work correctly</td>
+  </tr>
+  <tr>
+   <td>4. Rolling migration</td>
+   <td>Migrate VMs in batches; after each batch is accepted, move the released hosts to Kubernetes</td>
+   <td>Each batch passes workload and BMH management acceptance before the next one starts</td>
+  </tr>
+  <tr>
+   <td>5. Completion</td>
+   <td>Switch the management endpoints, observe operations, and retire the source environment</td>
+   <td>Monitoring stays stable beyond the rollback retention period</td>
+  </tr>
+ </tbody>
+</table>
+<h2>Migrate VMs with Forklift</h2>
+<p>Forklift, an open source tool for migrating VMs to KubeVirt, moved the VMs and their disks. Everything is declared as Kubernetes resources, so each batch is reviewable and repeatable.</p>
+<p>The team worked one team-owned vSphere cluster at a time. Each batch followed the same pattern:</p>
+<ol>
+ <li>Register the vSphere source and the destination cluster as Provider resources.</li>
+ <li>Map vSphere networks and datastores to destination networks and StorageClasses with a NetworkMap and a StorageMap.</li>
+ <li>List the batch’s VMs in a Plan and wait for its validation conditions to pass.</li>
+ <li>Start the batch with a Migration.</li>
+ <li>Create the VirtualMachineBMC resources and update the BMHs for that batch.</li>
+</ol>
+<h3>Troubleshooting: Guest OS Detection and VirtIO Driver Injection</h3>
+<table>
+ <thead>
+  <tr>
+   <th>Symptom</th>
+   <th>Likely cause</th>
+   <th>Fix</th>
+  </tr>
+ </thead>
+ <tbody>
+  <tr>
+   <td>Conversion fails with no operating system detected</td>
+   <td>Unsupported or customized OS, or encrypted disks virt-v2v cannot inspect</td>
+   <td>Confirm the OS is supported by virt-v2v; decrypt or migrate those VMs separately</td>
+  </tr>
+  <tr>
+   <td>Linux VM drops to an emergency shell on first boot</td>
+   <td>Initramfs has no VirtIO block or SCSI driver</td>
+   <td>Rebuild the initramfs with virtio_blk, virtio_scsi, virtio_net, and virtio_pci before migration</td>
+  </tr>
+  <tr>
+   <td>Linux VM cannot find its root or data disks</td>
+   <td>/etc/fstab or the bootloader uses device names such as /dev/sda</td>
+   <td>Switch to UUIDs or labels before migration</td>
+  </tr>
+  <tr>
+   <td>Windows VM shows a boot device error</td>
+   <td>VirtIO storage driver missing</td>
+   <td>Make the virtio-win drivers available to the conversion, or preinstall them in the source VM</td>
+  </tr>
+  <tr>
+   <td>VM boots but has no network</td>
+   <td>Interface renamed or VirtIO network driver missing</td>
+   <td>Check the network map and guest interface naming rules</td>
+  </tr>
+ </tbody>
+</table>
+<h2>Environment Scale and Outcomes</h2>
+<p>The migration covered about 10 team-owned vSphere clusters, about 300 hosts, and about 2,500 test VMs, moved batch by batch onto KubeVirt.</p>
+<p>What changed for the teams:</p>
+<ul>
+ <li>Tests did not change. Deployment and end-to-end suites kept talking IPMI to the same BMH records; only each BMC address moved.</li>
+ <li>BMCs became Kubernetes resources. Creating, auditing, and deleting a BMC is now a kubectl or GitOps operation instead of a host-level script.</li>
+ <li>Credentials moved into Secrets. Per-VM credentials are managed and rotated with standard Kubernetes tooling and RBAC.</li>
+ <li>Cutover risk stayed small. Decoupling the workload path from the BMC path meant each batch could be accepted or rolled back on its own.</li>
+ <li>One platform for the lab. Test VMs now run on the same Kubernetes foundation as the rest of the team’s cloud native workloads.</li>
+ <li><strong>Same hardware.</strong> The migration ran in place: each accepted batch freed vSphere hosts, which then joined the Kubernetes cluster.</li>
+</ul>
+<table>
+ <thead>
+  <tr>
+   <th>Project</th>
+   <th>CNCF maturity</th>
+   <th>Role in this migration</th>
+  </tr>
+ </thead>
+ <tbody>
+  <tr>
+   <td>Kubernetes</td>
+   <td>Graduated</td>
+   <td>Platform for the rebuilt test lab</td>
+  </tr>
+  <tr>
+   <td>KubeVirt</td>
+   <td>Graduated</td>
+   <td>Runs the migrated VMs; CDI handles disk import</td>
+  </tr>
+  <tr>
+   <td>Metal3</td>
+   <td>Incubating</td>
+   <td>Provisions and manages VMs as BareMetalHosts over IPMI</td>
+  </tr>
+  <tr>
+   <td>cert-manager</td>
+   <td>Graduated</td>
+   <td>Issues KubeVirtBMC webhook certificates</td>
+  </tr>
+  <tr>
+   <td>Helm</td>
+   <td>Graduated</td>
+   <td>Installs cert-manager and KubeVirtBMC</td>
+  </tr>
+ </tbody>
+</table>
+<h2>Conclusion: Turn a Migration into a Management Upgrade</h2>
+<p>A hypervisor migration is easiest when the tools above do not notice. By pairing Forklift for workloads with KubeVirtBMC for out-of-band management, this adopter moved about 2,500 test VMs to KubeVirt while Metal3 and every IPMI-based test kept working unchanged. Along the way, BMCs became declarative, auditable Kubernetes resources instead of host-level processes.</p>
+<p>If your test lab or CI still depends on VirtualBMC, the same pattern applies: migrate in batches, recreate each BMC with a VirtualMachineBMC, repoint the BMH, and accept each batch before moving on.</p>

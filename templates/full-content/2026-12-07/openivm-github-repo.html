@@ -1,0 +1,207 @@
+<h1>OpenIVM</h1>
+<p>A DuckDB extension for <strong>incremental view maintenance</strong> (IVM). Define materialized views in SQL, compose them into pipelines, and refresh supported queries incrementally.</p>
+<p>Based on the OpenIVM paper (SIGMOD 2024).</p>
+<h2>Quick start</h2>
+<p>This is the first release of OpenIVM, under the MIT license. We have extensively tested and benchmarked it. We're still learning how OpenIVM behaves on production workloads, but if you’d like to try it on one of your pipelines and have any question or problem, feel free to email me at ilaria@cwi.nl. We aim to publish a bug-fix release by the end of 2026; in the meantime, issues and feature requests are welcome.</p>
+<p>Install and load OpenIVM in DuckDB v2.0.1. You can also build OpenIVM yourself by following the source build guide.</p>
+<pre><code>INSTALL openivm FROM community;
+LOAD openivm;</code></pre>
+<p>Run the following SQL in the DuckDB prompt.</p>
+<pre><code>-- Create a base table and a materialized view
+CREATE TABLE sales (region VARCHAR, product VARCHAR, amount INT);
+INSERT INTO sales VALUES ('US', 'Widget', 100), ('EU', 'Gadget', 200);
+
+CREATE MATERIALIZED VIEW regional_totals AS
+    SELECT region, SUM(amount) AS total, COUNT(*) AS cnt
+    FROM sales
+    GROUP BY region;
+
+-- Insert new data
+INSERT INTO sales VALUES ('US', 'Bolt', 50), ('JP', 'Gear', 300);
+
+-- Refresh the view after the insert
+PRAGMA refresh('regional_totals');
+
+SELECT * FROM regional_totals ORDER BY region;</code></pre>
+<p>Run these statements at the prompt, from a SQL file, or in one multi-statement DuckDB client call. DuckDB executes the preceding <code>CREATE MATERIALIZED VIEW</code> and <code>INSERT</code> before it expands <code>PRAGMA refresh</code>.</p>
+<p>For native DuckDB source tables, use connections with OpenIVM loaded for inserts, updates, and deletes so it can capture the changes. See the build and setup guide.</p>
+<p>Base table schema changes (<code>ADD</code>, <code>DROP</code>, <code>RENAME COLUMN</code>) are propagated by OpenIVM. Delta tables are synced, referenced renames update MV metadata, and referenced drops are blocked with an error. See schema evolution.</p>
+<h2>Data pipelines and DuckLake</h2>
+<p>Materialized views can be stacked into pipelines, including over DuckLake tables. DuckLake's snapshot-based time travel enables delta computation through native change tracking, avoiding storage duplication. See DuckLake IVM integration.</p>
+<pre><code>INSTALL ducklake;
+LOAD ducklake;
+ATTACH ':memory:' AS dl (TYPE ducklake);
+
+CREATE TABLE dl.orders (id INT, product VARCHAR, region VARCHAR, amount INT);
+INSERT INTO dl.orders VALUES (1, 'Widget', 'US', 500), (2, 'Gadget', 'EU', 200), (3, 'Widget', 'EU', 800);
+
+-- REFRESH EVERY schedules refreshes through a background daemon.
+-- First materialized view groups orders by product.
+CREATE MATERIALIZED VIEW dl.product_totals REFRESH EVERY '5 minutes' AS
+    SELECT product, SUM(amount) AS total, COUNT(*) AS cnt FROM dl.orders GROUP BY product;
+
+-- Second MV: built on top of the first
+CREATE MATERIALIZED VIEW dl.top_products REFRESH EVERY '10 minutes' AS
+    SELECT product, total FROM dl.product_totals WHERE total &gt; 1000;
+
+-- Cascade modes (controls automatic refresh propagation):
+SET openivm_cascade_refresh = 'downstream';  -- default: refreshing product_totals also refreshes top_products
+SET openivm_cascade_refresh = 'upstream';    -- refreshing top_products first refreshes product_totals
+SET openivm_cascade_refresh = 'both';        -- refresh in both directions
+SET openivm_cascade_refresh = 'off';         -- no cascade, each view refreshes independently</code></pre>
+<p>Scheduled refreshes run while the DuckDB database is open. OpenIVM may support trigger-based refresh in the future. DuckLake currently lacks table triggers. See automatic refresh.</p>
+<p>Note: without cascading refresh, views refreshing independently may see stale upstream data — results are consistent but not fresh until the next ordered refresh. See pipelines.</p>
+<h2>SQL syntax</h2>
+<pre><code>CREATE [OR REPLACE] MATERIALIZED VIEW [catalog.][schema.]name
+    [REFRESH EVERY '&lt;interval&gt;']
+    AS &lt;query&gt;;
+
+ALTER MATERIALIZED VIEW [catalog.][schema.]name
+    SET REFRESH EVERY '&lt;interval&gt;';
+
+ALTER MATERIALIZED VIEW [catalog.][schema.]name
+    SET REFRESH MANUAL;
+
+DROP MATERIALIZED VIEW [IF EXISTS] [catalog.][schema.]name
+    [CASCADE];</code></pre>
+<p><code>DROP MATERIALIZED VIEW</code> aliases <code>DROP VIEW</code>. Both remove the view, its internal tables, and its metadata. See parser syntax and limitations for details.</p>
+<h2>Performance</h2>
+<p>In our TPC-DI SF100 benchmark, dbt batches with 1% and 0.01% inserts ran 2.9× and 3.0× faster, respectively, than with DuckDB full refresh. Creating a materialized view adds some upfront cost to set up change tracking, record metadata, and populate hidden columns used during refresh.</p>
+<p>Incremental refresh is especially useful when each batch changes a small fraction of a large dataset. We regularly benchmark OpenIVM across TPC-DI, AI-generated queries, and production-like workloads. Explore the benchmark results.</p>
+<h2>Supported operators</h2>
+<p>Many query shapes that cannot be maintained incrementally use full refresh. See limitations for unsupported cases.</p>
+<table>
+ <thead>
+  <tr>
+   <th>Operator</th>
+   <th>Strategy</th>
+  </tr>
+ </thead>
+ <tbody>
+  <tr>
+   <td><code>SELECT ... FROM</code>, <code>WHERE</code>, expressions</td>
+   <td>Incremental</td>
+  </tr>
+  <tr>
+   <td><code>GROUP BY</code> + <code>SUM</code>, <code>COUNT</code>, <code>AVG</code></td>
+   <td>Incremental</td>
+  </tr>
+  <tr>
+   <td><code>STDDEV</code>, <code>VARIANCE</code> (all variants)</td>
+   <td>Incremental</td>
+  </tr>
+  <tr>
+   <td><code>MIN</code>, <code>MAX</code></td>
+   <td>Incremental (insert-only) / group-recompute</td>
+  </tr>
+  <tr>
+   <td><code>HAVING</code></td>
+   <td>Incremental</td>
+  </tr>
+  <tr>
+   <td>Ungrouped aggregates</td>
+   <td>Incremental</td>
+  </tr>
+  <tr>
+   <td><code>INNER JOIN</code>, <code>CROSS JOIN</code>, arbitrary join predicates</td>
+   <td>Incremental</td>
+  </tr>
+  <tr>
+   <td><code>LEFT JOIN</code>, <code>RIGHT JOIN</code></td>
+   <td>Incremental</td>
+  </tr>
+  <tr>
+   <td><code>FULL OUTER JOIN</code></td>
+   <td>Incremental (MERGE + recompute)</td>
+  </tr>
+  <tr>
+   <td><code>SEMI JOIN</code>, <code>ANTI JOIN</code>, <code>EXISTS</code>, <code>NOT EXISTS</code></td>
+   <td>Aux-state incremental for supported projection shapes</td>
+  </tr>
+  <tr>
+   <td><code>UNION ALL</code></td>
+   <td>Incremental</td>
+  </tr>
+  <tr>
+   <td><code>DISTINCT</code></td>
+   <td>Incremental</td>
+  </tr>
+  <tr>
+   <td><code>ORDER BY ... LIMIT k</code> (top-k)</td>
+   <td>Incremental, with top-k selected at publication</td>
+  </tr>
+  <tr>
+   <td>Window functions (<code>ROW_NUMBER</code>, <code>RANK</code>, etc.)</td>
+   <td>Partition-level recompute</td>
+  </tr>
+  <tr>
+   <td><code>LIST</code> aggregates</td>
+   <td>Incremental</td>
+  </tr>
+  <tr>
+   <td><code>WITH</code> (CTEs), decorrelated subqueries, scalar correlated subqueries</td>
+   <td>Incremental when the lowered plan uses supported operators; scalar <code>SINGLE</code> delim shapes use affected-key recompute</td>
+  </tr>
+ </tbody>
+</table>
+<h2>Settings</h2>
+<table>
+ <thead>
+  <tr>
+   <th>Setting</th>
+   <th>Default</th>
+   <th>Description</th>
+  </tr>
+ </thead>
+ <tbody>
+  <tr>
+   <td><code>openivm_cascade_refresh</code></td>
+   <td><code>downstream</code></td>
+   <td>Cascade mode: <code>off</code>, <code>upstream</code>, <code>downstream</code>, <code>both</code></td>
+  </tr>
+  <tr>
+   <td><code>openivm_refresh_mode</code></td>
+   <td><code>incremental</code></td>
+   <td><code>full</code> forces full recompute; <code>incremental</code> (or <code>auto</code>) uses the strategy chosen at creation</td>
+  </tr>
+  <tr>
+   <td><code>openivm_disable_daemon</code></td>
+   <td><code>false</code></td>
+   <td>Do not start the background refresh daemon at extension load</td>
+  </tr>
+ </tbody>
+</table>
+<h2>Pragmas and functions</h2>
+<table>
+ <thead>
+  <tr>
+   <th>Call</th>
+   <th>Description</th>
+  </tr>
+ </thead>
+ <tbody>
+  <tr>
+   <td><code>PRAGMA refresh('view_name')</code></td>
+   <td>Refresh a materialized view</td>
+  </tr>
+  <tr>
+   <td><code>PRAGMA refresh_status('view_name')</code></td>
+   <td>Show refresh interval, last/next refresh, daemon status</td>
+  </tr>
+  <tr>
+   <td><code>PRAGMA refresh_cost('view_name')</code></td>
+   <td>Show incremental refresh vs full recompute cost estimate</td>
+  </tr>
+ </tbody>
+</table>
+<h2>Documentation</h2>
+<ul>
+ <li>DuckLake integration — IVM over DuckLake tables with native change tracking</li>
+ <li>Spark support — Spark input dialect, compile-only Spark output, Spark hints</li>
+ <li>Operators — How each SQL operator is incrementalized</li>
+ <li>Refresh — Refresh strategies, automatic refresh, pipelines, and refresh hooks</li>
+ <li>Optimizations — Delta consolidation, FK pruning, empty-delta skip, append-only, indexing</li>
+ <li>Internals — Delta tables, parser, concurrency, cost model, schema evolution</li>
+ <li>Limitations — Unsupported operators, known restrictions</li>
+ <li>Build — Building, testing, benchmarks</li>
+</ul>

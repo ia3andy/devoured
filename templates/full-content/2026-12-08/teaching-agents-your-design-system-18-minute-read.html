@@ -1,0 +1,290 @@
+<p>Your design system may be immaculately documented for the designers and developers at your company, but how well can AI coding agents understand it?</p>
+<p>As the audience of design systems has expanded to agents, there are a few key techniques used to provide guardrails. Here are five essentials for improving how AI agents can understand and use a design system:</p>
+<ol>
+ <li>Make the system machine readable</li>
+ <li>Start with a small instructions file</li>
+ <li>Add a retrieval path</li>
+ <li>A generate → check → fix loop</li>
+ <li>Evals establish the baseline</li>
+</ol>
+<p>I’ve created a practical example repo which can be used as a reference for each of the techniques: <code>design-system-harness</code>. I also highly recommend checking out the MCP and prompts from the State of AI in Design Systems for a full audit of your own system.</p>
+<blockquote>
+ <p><strong>Note:</strong> This post follows the harness model presented in Robin Di Capua’s A design system harness as a concrete companion example. For more real-world examples of these techniques, explore the plethora of data curated in Kaelig Deloumeau-Prigent’s State of AI in Design Systems.</p>
+</blockquote>
+<h2>1. Make the system machine readable</h2>
+<p>Assume a coding agent has NEVER seen your system. It knows React, and it has read thousands of component libraries.</p>
+<p>But, when you ask it to build a login form, it fills the gaps with what it knows about MUI, Chakra &amp; co. It reaches for <code>&lt;Box&gt;</code> or <code>&lt;Flex&gt;</code> and passes <code>padding: 16</code>, because those work for the design systems it was trained on.</p>
+<p>The fix is to give the agent something to read, a guidebook for your design system: a file called <code>llms.txt</code>.</p>
+<h3>What’s an <code>llms.txt</code>?</h3>
+<p><code>llms.txt</code> is an informal convention proposed in 2024 for publishing a plain Markdown file that acts as a table of contents specifically for language models. It tells the model what’s in the project (or package or system) and where to go for more details.</p>
+<p>In the example repo, the file lives at <code>packages/ds/docs/llms.txt</code> and contains the following:</p>
+<pre><code># Example DS
+
+&gt; A small React design system. Import everything from `@acme/ds`. Only the exports listed on this page exist.
+
+## Docs
+
+- [All components](llms-components.txt): props, examples and Do/Don't for every component in one file
+- [Tokens](llms-tokens.txt): every color, space, radius and font size token
+
+## Components
+
+- [Alert](components/alert.md): A short, colored message that tells the user about the result of an action or the state of the page.
+- [Button](components/button.md): Triggers an action, such as submitting a form or opening a dialog.
+- [Card](components/card.md): A bordered surface that groups related content, such as a form or a settings section.
+- [Heading](components/heading.md): A page or section title. Renders the matching `&lt;h1&gt;` to `&lt;h3&gt;` element.
+- [Stack](components/stack.md): Lays out children in a row or column with consistent spacing between them. `Stack` is the only layout primitive in this design system.
+- [TextField](components/textfield.md): A single-line text input with a built-in label and error message.
+
+## Exports
+
+This is the complete list of what `@acme/ds` exports.
+
+- Components: `Alert`, `Button`, `Card`, `Heading`, `Stack`, `TextField`
+- Functions: `token`
+- Types: `AlertProps`, `ButtonProps`, `CardProps`, `HeadingProps`, `SpaceToken`, `StackProps`, `TextFieldProps`, `TokenPath`
+
+## Not exported
+
+- `Box` does not exist. Use `Stack`.
+- `Container` does not exist. Use `Stack`.
+- `Flex` does not exist. Use `Stack`.
+- `Grid` does not exist. Use `Stack`.</code></pre>
+<p>An agent learns three things: which components exist, where the full documentation lives, and common component name hallucinations to avoid. The last section is a bit unusual, as most docs only say what is available.</p>
+<p>In the example repo, there are also two larger files that contain the full docs for components and tokens. An agent might choose to load everything at once depending on the context window size and task.</p>
+<p>Inside the example app, the agent never actually opens <code>llms.txt</code>. The same generated content reaches it through the skill and the <code>ds</code> CLI (more on both below). <code>llms.txt</code> is for every agent <em>without</em> the harness: one reading your docs site, an editor indexing your package, or an app that hasn’t set up the skills yet.</p>
+<h3>Generate it, don’t write it</h3>
+<p><strong>Nobody edits <code>llms.txt</code> by hand.</strong> A build script reads the design system’s source code to generate the files. It produces the files from the component prop types and their comments, each component’s usage notes and Do/Don’t rules, its example files, the list of exports, and the token definitions. The same build script also writes the per-component files that the <code>llms.txt</code> fans out to.</p>
+<p>Hand-written docs will drift. As soon as a prop is renamed, or a new component added, or token usage updated, the docs are outdated. To prevent the agent from following old instructions, a key principle is to have <strong>one source of truth</strong> and generate LLM assets from that single source.</p>
+<h2>2. Start with a small instructions file</h2>
+<p>Generated docs give the agent a short, accurate answer to “what’s here?” But an agent working in your app still has to know where to look, and it has to know the rules for this repo before it writes any code. Cue <code>AGENTS.md</code>.</p>
+<p><code>AGENTS.md</code> is a plain ole Markdown file in the repo root. Most coding agents look for it automatically every session. It’s the one piece of text you can assume is read before anything else.</p>
+<p>It’s tempting to shove everything in it. But, the agent reads this file <em>every time</em>. That costs precious context on every task. A long instruction file can also get skimmed, possibly skipping important rules among the minor ones (agents aren’t too different from humans in that regard).</p>
+<p>This example repo keeps <code>AGENTS.md</code> under 60 lines, treating it like a router (not a manual). It has five rules, links to the skills, a table of commands, and an incorrect vs correct example.</p>
+<pre><code>## UI
+
+All UI in this repo is built with the design system `@acme/ds`.
+It is not in your training data. Look things up; do not guess.
+
+### Rules
+
+1. **Read before you write.** Run `pnpm ds docs get &lt;Component&gt;` before using a
+   component. Do not rely on what you remember from other libraries.
+2. **Import UI only from `@acme/ds`, and only what it exports.** `pnpm ds exports`
+   prints the full list.
+3. **No raw values.** Never write hex colors or px sizes. Use `token("...")`
+   from `@acme/ds`. `pnpm ds tokens list` prints every token.
+4. **A task is not complete until `ds check` passes.** Run `pnpm ds check`, fix
+   every problem it reports, and run it again.
+5. **Import the stylesheet once.** The app's entry file imports
+   `@acme/ds/tokens.css`. Pages and components never import it.
+
+Read the skill for your task before you start:
+
+- Building or changing UI: [.claude/skills/build-ui/SKILL.md](.claude/skills/build-ui/SKILL.md)
+- Reviewing UI: [.claude/skills/review-ui/SKILL.md](.claude/skills/review-ui/SKILL.md)</code></pre>
+<p>Everything else is put into a <strong>skill</strong>. A skill is a separate instruction file for a particular kind of task, which the agent reads when it needs it. <code>AGENTS.md</code> just links to it in one line (either building/changing UI or reviewing UI).</p>
+<p>The skill then has its own routing table that matches the task to the proper reference:</p>
+<ul>
+ <li>Building a form → <code>TextField</code> docs</li>
+ <li>Spacing things out → layout guide</li>
+ <li>Choosing a color → token list</li>
+</ul>
+<p>Because of this progressive disclosure structure, an agent tasked with fixing a typo in the README should never load a skill for how to use the design system. However, an agent building a login form will discover the skills and docs it needs.</p>
+<h3>Keeping it tiny</h3>
+<p>The natural fix for when an agent gets something wrong is to add another line to the <code>AGENTS.md</code>, but there is a better way! This repo has tests for its agent instructions:</p>
+<ul>
+ <li><strong>Line count.</strong> The test fails if <code>AGENTS.md</code> reaches 60 lines. New details go into the skill.</li>
+ <li><strong>Completion rule.</strong> The file must contain the exact sentence “A task is not complete until <code>ds check</code> passes.” Without this, agents might think they are done without checking their work.</li>
+ <li><strong>Known hallucinations.</strong> The design system’s config (<code>packages/ds/system.ts</code>) lists common agent-invented names, like <code>Box</code> and <code>Flex</code>, and the real component to use instead. The test fails if an invented name is actually exported, or if its replacement isn’t.</li>
+</ul>
+<p>These tests are like the “build step” for the <code>AGENTS.md</code>, ensuring the good intention of “keep it short and accurate” is something that can be flagged in CI.</p>
+<h2>3. A retrieval path</h2>
+<p><code>AGENTS.md</code> tells the agent “hey, read the docs before writing anything”, but that assumes the agent knows how to easily get the info it needs. If it takes too many tries to get the right docs, an agent may start writing from memory (i.e. the data the model was trained on).</p>
+<p>Give the agent one obvious way to get the docs: a tiny command-line tool, called <code>ds</code> in our example.</p>
+<pre><code>pnpm ds docs get Button     # props, examples and Do/Don't for one component
+pnpm ds docs search spacing # find the docs sections that match a query
+pnpm ds exports             # everything @acme/ds exports, and what it doesn't
+pnpm ds tokens list         # every color, space, radius and font size token</code></pre>
+<p>Each command returns a short, focused answer. <code>ds docs get Button</code> prints the button’s props table, example and guidance, and not a thing about the other components. This keeps the agent’s context small and on topic.</p>
+<p>The CLI also handles wrong guesses, like something that doesn’t exist. If it is a known hallucination, it gets pointed to a valid option instead:</p>
+<pre><code>$ pnpm ds docs get Box
+Box is not a component in @acme/ds. Use Stack (see: ds docs get Stack).</code></pre>
+<h3>What about MCP?</h3>
+<p>A popular alternative to a CLI is the Model Context Protocol (or MCP). MCP is a standard way to give an agent new tools. I’ve added one to this repo as an example. But it’s optional, and I still think the CLI should come first.</p>
+<p>Almost every coding agent can run shell commands, so a CLI works without any setup. An MCP server has to be installed and configured in each tool that uses it, and not every agent supports it the same way.</p>
+<p>Shell commands are also easy for people to run. You can type the same commands the agent ran to see precisely what it saw.</p>
+<p><strong>The MCP server is for agents that can’t use a shell.</strong> It provides the same four lookups as tools named <code>docs_get</code>, <code>docs_search</code>, <code>exports</code>, and <code>tokens_list</code>. To prevent divergence between the MCP and CLI, the logic is shared. Each MCP tool calls the same library function as the matching CLI command. This is the same one-source principle as the generated docs.</p>
+<h2>4. A generate → check → fix loop</h2>
+<p>Machine-readable docs nudge the agent in the right direction, giving it a solid starting point for authoring correct code. But, what should happen when it doesn’t? We want to provide a way to quickly catch errors and enable the agent to get back on track without a person stepping in.</p>
+<p>The loop™ has three steps:</p>
+<ol>
+ <li>Agent starts writing code</li>
+ <li>Check to see if anything went awry</li>
+ <li>Fix the problems and check again (repeat until everything passes)</li>
+</ol>
+<p>For generating code, our little CLI is limited to two patterns. <code>ds add</code> can scaffold a new page or a form allowing the agent to start from correct code. This is a consistent template built from our components to throw in a playground or a new product feature.</p>
+<p>The check step uses static analysis tools such as the TypeScript compiler and ESLint. It is fully deterministic, fast, and repeatable (i.e. no LLMs in the check). There is a hook that runs each time the agent makes a file edit. In the playground, <code>ds.config.ts</code> scopes the check to <code>src/</code>. In a design system consumer’s codebase, it would target wherever their app code lives (e.g. <code>app/</code>, <code>src/</code>, <code>pages/</code>, etc).</p>
+<p>If the <code>ds check</code> reports issues, the instructions in <code>AGENTS.md</code> tell the agent not to deem the task complete until all violations are fixed.</p>
+<h2>5. Evals establish the baseline</h2>
+<p>An LLM evaluation (evals for short) is a synthetic process for measuring how accurately and effectively an LLM performs against defined quality criteria (i.e. how well did the agent do building with the design system). Each eval task is sent to an agent in our playground app and scored on two criteria:</p>
+<ol>
+ <li>did it follow the rules (check)</li>
+ <li>did it make the right choices (intent checks)</li>
+</ol>
+<h3>Structure of an eval task</h3>
+<p>Each file in <code>evals/tasks/</code> is one UI request. For example, the <code>login-form.json</code> looks like this:</p>
+<pre><code>\{
+  "id": "login-form",
+  "prompt": "Build a login form with an email field, a password field and a primary \"Sign in\" button. Export it as LoginForm.",
+  "target": "src/pages/LoginForm.tsx",
+  "intent": [
+    \{ "element": "form" },
+    \{
+      "element": "TextField",
+      "props": \{ "type": "email" },
+      "rule": "textfield/input-types"
+    },
+    \{
+      "element": "TextField",
+      "props": \{ "type": "password" },
+      "rule": "textfield/input-types"
+    },
+    \{
+      "element": "Button",
+      "props": \{ "type": "submit" },
+      "rule": "button/submit-type"
+    },
+    \{
+      "element": "Button",
+      "props": \{ "variant": "primary" },
+      "count": 1,
+      "rule": "button/one-primary"
+    }
+  ]
+}</code></pre>
+<p>There are eight tasks in total that test rules covered by the generated docs. In a real design system, you’d tailor this to the common tasks and features of your product.</p>
+<p>Each task can run several times (<code>--runs</code>), with a few agents running in parallel. For each run, <code>evals/agent.ts</code> does three things:</p>
+<ol>
+ <li><strong>Builds a workspace.</strong> It copies the playground into a temp folder with as much of the harness as the <code>--variant</code> flag asks for: from <code>none</code> (only compiled JavaScript and <code>.d.ts</code> types), adding the generated docs, then the CLI, then <code>AGENTS.md</code> and the skills, up to <code>full</code> with the edit hook.</li>
+ <li><strong>Runs the agent.</strong> It runs <code>claude -p</code> with the task prompt plus “Use this repo’s design system. Write it to ”.</li>
+ <li><strong>Scores the result.</strong> It runs <code>ds check</code> to ensure all rules are followed: type-check, lint rules, and audits. It also parses the target file’s JSX and checks each intent entry defined in the task. This catches decisions that the check step can’t discover, such as a missing <code>Alert</code>, a wrong heading level, or a submit button without <code>type="submit"</code>.</li>
+</ol>
+<p>A task gets a pass only if all four are true:</p>
+<ul>
+ <li>the agent exited cleanly (no errors)</li>
+ <li>the target file exists</li>
+ <li><code>ds check</code> found no issues</li>
+ <li>every intent is correct</li>
+</ul>
+<h3>Output and baseline</h3>
+<p>After running all the tasks, a full report is saved to <code>evals/results/</code> with each violation and unmet intent.</p>
+<p>Running with <code>--save-baseline</code> records each task’s pass rate in <code>evals/baseline.json</code>. Later runs mark a task as <code>REGRESSED</code> when its pass rate drops by more than one run out of n, or <code>improved</code> when it rises by more than one. The baseline helps determine where the harness needs work, and only the <code>full</code> variant can be saved as the baseline.</p>
+<h2>How’d the example harness do?</h2>
+<p>I ran all eight tasks five times with and without the harness. Testing three different models, this is a total of 240 runs (5 runs x 8 tasks x 2 variations x 3 models = 240 total). Here are the results:</p>
+<table>
+ <thead>
+  <tr>
+   <th>Model</th>
+   <th>Without the harness</th>
+   <th>With it</th>
+   <th>Cost per run, without / with</th>
+  </tr>
+ </thead>
+ <tbody>
+  <tr>
+   <td>Haiku 5.5</td>
+   <td>26 of 40</td>
+   <td>36 of 40</td>
+   <td>$0.007 / $0.006</td>
+  </tr>
+  <tr>
+   <td>Sonnet 5.5</td>
+   <td>35 of 40</td>
+   <td>40 of 40</td>
+   <td>$0.09 / $0.09</td>
+  </tr>
+  <tr>
+   <td>Opus 5.5</td>
+   <td>32 of 40</td>
+   <td>40 of 40</td>
+   <td>$0.18 / $0.16</td>
+  </tr>
+ </tbody>
+</table>
+<p>Even in our simple example design system, <strong>every model did better with the harness</strong>, including the bigger models. Without it, Opus went against the system: centered content with flex <code>&lt;div&gt;</code>s, hard-coded pixel widths, and used incorrect <code>Card</code> heading levels. With the guidance of the harness, every model used fewer turns and cost either the same or less.</p>
+<p>Haiku with the harness passed about as many runs as Sonnet without it (36 to 35), at about a sixteenth of the cost per run, and more than Opus without it.</p>
+<p>To see how each technique contributed, I ran Haiku again, but adding the harness one layer at a time.</p>
+<table>
+ <thead>
+  <tr>
+   <th>Setup</th>
+   <th>Adds</th>
+   <th>Passed</th>
+   <th>Passed <code>ds check</code></th>
+   <th>Median turns</th>
+   <th>Cost per run</th>
+  </tr>
+ </thead>
+ <tbody>
+  <tr>
+   <td><code>none</code></td>
+   <td>Compiled JS and <code>.d.ts</code> types</td>
+   <td>26 of 40</td>
+   <td>32 of 40</td>
+   <td>11</td>
+   <td>$0.007</td>
+  </tr>
+  <tr>
+   <td><code>docs</code></td>
+   <td>Generated docs</td>
+   <td>35 of 40</td>
+   <td>40 of 40</td>
+   <td>10</td>
+   <td>$0.007</td>
+  </tr>
+  <tr>
+   <td><code>docs-cli</code></td>
+   <td>The <code>ds</code> CLI</td>
+   <td>34 of 40</td>
+   <td>39 of 40</td>
+   <td>11</td>
+   <td>$0.007</td>
+  </tr>
+  <tr>
+   <td><code>docs-cli-agents</code></td>
+   <td><code>AGENTS.md</code> and skills</td>
+   <td>38 of 40</td>
+   <td>40 of 40</td>
+   <td>8</td>
+   <td>$0.005</td>
+  </tr>
+  <tr>
+   <td><code>full</code></td>
+   <td>The edit hook</td>
+   <td>36 of 40</td>
+   <td>40 of 40</td>
+   <td>8</td>
+   <td>$0.006</td>
+  </tr>
+ </tbody>
+</table>
+<p>The docs accounted for most of the improvement. They took Haiku from 26 to 35 passes. Two tasks Haiku struggled with, <code>empty-state</code> and <code>workspace-settings</code>, went from 1 pass in 10 runs to 10 of 10.</p>
+<p>The CLI alone didn’t help (34 passes, compared to 35 with only the docs) until <code>AGENTS.md</code> and the skills instructed the agent how to use it. Then, passes went up to 38 and median turns fell from 11 to 8.</p>
+<p>The edit hook made no difference here. By the time it was added, every run already passed <code>ds check</code>, so there was nothing left for it to catch. The hook is simply the added safety net in case an agent skips the instructions, which might happen in more complex or long-running tasks.</p>
+<p>One interesting finding is in the unmet intent for the <code>import-results</code> task. Haiku only started passing this task once the skills were added. But even with the full harness, the failure was due to writing plain text inside a card instead of an <code>Alert</code>. Though the task prompt asks for the result of an import, including skipped rows (something that should direct it to use an <code>Alert</code>), the eval revealed that the system’s skill wording was too weak to consistently be picked up. The refinement might be to update the skill instructions to be more reliably found by the tested prompt, or to refine the task prompt if it is too ambiguous.</p>
+<h2>Wrapping up</h2>
+<p>Each of the five techniques answers a question the agent might have:</p>
+<ol>
+ <li><strong>What exists?</strong> Docs generated from the source, indexed by <code>llms.txt</code>.</li>
+ <li><strong>What are the rules here?</strong> A short <code>AGENTS.md</code>.</li>
+ <li><strong>Where do I look?</strong> The <code>ds</code> CLI (or MCP server).</li>
+ <li><strong>Did I get it right?</strong> A <code>ds check</code> step after each edit.</li>
+ <li><strong>Are the outcomes getting better or worse?</strong> Evals create the baseline to compare future changes.</li>
+</ol>
+<p>Treat the AI agent like a capable new teammate who has never seen the system before. Instead of trying to teach them all about the system upfront, we hand them the right docs just-in-time depending on the task.</p>
+<h2>Credits</h2>
+<ul>
+ <li>Robin Di Capua, A design system harness</li>
+ <li>Kaelig Deloumeau-Prigent, State of AI in Design Systems</li>
+</ul>
