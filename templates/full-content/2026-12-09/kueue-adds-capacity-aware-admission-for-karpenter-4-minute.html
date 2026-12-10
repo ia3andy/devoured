@@ -1,0 +1,39 @@
+<h2>Kueue Now Works with Karpenter: Capacity-Aware Admission with CapacityBuffers</h2>
+<p>Many teams run batch and AI/ML workloads on clusters that grow and shrink with demand. Kueue decides when those workloads can start, and an autoscaler such as Karpenter adds the nodes they need. Until now, Kueue could admit a job before Karpenter had the nodes for it, because Kueue had no way to ask Karpenter for capacity and wait until it was ready.</p>
+<p>Kueue v0.21 adds a CapacityBuffer admission check, an alpha feature that closes this gap. Kueue now asks the autoscaler for capacity through the CapacityBuffer API, which Karpenter supports, and admits a workload only after Karpenter reports that it has room for it.</p>
+<h2>Quota is not capacity</h2>
+<p>Kueue admits a workload when its ClusterQueue has enough quota for it. Quota is a budget: it says how much CPU, GPUs, or other resources a team may use, not how many nodes exist right now. On a cluster that scales with demand, the nodes for that quota may not exist yet. For example, a team can have quota for 16 GPUs while the cluster has no GPU nodes at all, because they are only added when needed.</p>
+<p>When Kueue admits such a workload, the job starts and creates its Pods, but there is nowhere to run them yet. The Pods stay <code>Pending</code> until the new nodes are ready, and while they wait, the workload holds quota that other workloads in the queue could have used. For a distributed training job, whose workers only make progress together, it is worse: the workers that start first sit idle on expensive accelerators until the nodes for the other workers are ready.</p>
+<p>Kueue already solves this for Cluster Autoscaler with the ProvisioningRequest admission check: Kueue asks Cluster Autoscaler for the capacity and admits the workload once it is provisioned. Karpenter does not implement ProvisioningRequest, so clusters that use Karpenter had no way to make Kueue wait for capacity. The CapacityBuffer admission check brings the same idea to Karpenter.</p>
+<h2>How it works</h2>
+<p>A CapacityBuffer asks an autoscaler to keep room in the cluster for a number of Pods with a given shape. The CapacityBuffer admission check uses it to make Kueue wait for capacity:</p>
+<ol>
+ <li>Kueue reserves quota for the workload, as usual.</li>
+ <li>Kueue creates a CapacityBuffer for the workload's Pods.</li>
+ <li>Karpenter sees the CapacityBuffer and tries to make room for the Pods, adding nodes if needed.</li>
+ <li>Once Karpenter reports that the buffer has room, Kueue admits the workload, and the job starts on that capacity. If the capacity does not arrive before the configured timeout, Kueue releases the quota so other workloads can use it, puts the workload back in the queue, and tries again later.</li>
+</ol>
+<p>The CapacityBuffer admission check documentation describes the details, such as which parts of a workload get a CapacityBuffer and the states the check goes through.</p>
+<h2>Getting started</h2>
+<p>You need Kueue v0.21 or later, with the alpha APIs installed and the <code>CapacityBufferACC</code> feature gate enabled, and Karpenter v1.14 or later, with its alpha <code>CapacityBuffer</code> feature gate enabled.</p>
+<p>The setup is small. A CapacityBufferConfig says which resources need capacity first and how long to wait for it:</p>
+<pre><code>apiVersion: kueue.x-k8s.io/v1alpha1
+kind: CapacityBufferConfig
+metadata:
+  name: capacity-buffer-config
+spec:
+  managedResources:
+  - nvidia.com/gpu
+  timeoutSeconds: 600
+</code></pre>
+<p><code>timeoutSeconds</code> is optional. If it is unset, Kueue waits for the capacity without a limit. Set it long enough to cover how long new nodes take to start in your cluster.</p>
+<p>An AdmissionCheck with the <code>kueue.x-k8s.io/capacity-buffer</code> controller refers to it, and a ClusterQueue lists that AdmissionCheck. From then on, Kueue waits for Karpenter's capacity before it admits workloads that request GPUs from that ClusterQueue. The documentation has the complete setup and an example Job.</p>
+<h2>What's next</h2>
+<p>The CapacityBuffer admission check is alpha, and the documentation lists its current limitations. Upstream work on CapacityBuffers would improve the integration:</p>
+<ul>
+ <li>Today, Kueue deletes a workload's CapacityBuffer once the workload's Pods are created. Capped CapacityBuffers would let the autoscaler count the workload's own Pods against the buffer, so Kueue could keep the buffer for as long as the workload runs.</li>
+ <li>Each autoscaler currently reports CapacityBuffer status in its own way, and Karpenter's can say that a buffer has room while its new nodes are still starting. A common status condition across autoscalers would report capacity only on nodes that are ready to run Pods, so Kueue could read the same signal from any autoscaler that implements CapacityBuffers.</li>
+ <li>Karpenter does not yet report whether missing capacity is only temporarily unavailable or cannot be provisioned at all, so Kueue cannot decide whether a workload should keep waiting or be rejected, and waits until the timeout. A signal for capacity that cannot be provisioned would let Kueue reject such workloads instead of waiting.</li>
+</ul>
+<h2>Get involved</h2>
+<p>The design is described in KEP-5133. If you try the feature, feedback is very welcome, whether it works well for you or you run into problems. You can share it in the Kueue or Karpenter repositories, or in the #wg-batch or #karpenter channels on Kubernetes Slack.</p>

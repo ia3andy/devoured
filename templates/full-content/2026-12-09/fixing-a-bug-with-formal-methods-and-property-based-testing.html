@@ -1,0 +1,224 @@
+<h1>Fixing a Bug with Formal Methods and Property-Based Testing</h1>
+<p>This post shows how we used formal methods, with the P language, to find and fix a concurrency bug in Teleport, then used property-based testing, with Rapid in Go, to prevent regressions.</p>
+<p>If you are not familiar with formal methods or property-based testing (PBT), this post is a gentle introduction to both. The issue is simple enough that most programmers can reason about it, and I'll walk you through modeling and fixing it step by step. You don't need experience with the P programming language or Rapid to follow along.</p>
+<h3>Illuminating our Thinking</h3>
+<p>This post is part of a series of blog posts from the Teleport Engineering team called "Illuminating our Thinking" where a pilot group used formal and semi-formal methods and frontier AI models to find and fix issues in Teleport.</p>
+<p>Each post shares the author's perspective and takeaways as we adopt formal methods at Teleport.</p>
+<h2>What is the P language?</h2>
+<p>P is a programming language for modeling and checking distributed systems as state machines that communicate by passing messages. Each machine starts out in a state, waits for a message, reacts to it, and maybe moves to a new state or sends messages to other machines. P runs your program many times, each time picking a different order in which the machines take turns handling their events, so it can catch bugs that only appear under an unlucky interleaving. This is the power of P and formal methods: it helps you find those difficult to reason about bugs.</p>
+<p>We chose P because it works at scale and is easy to onboard onto. This is not a minor concern for us as a team, onboarding a triple-digit number of engineers with little exposure to formal methods is not an easy task.</p>
+<h2>Modeling a concurrency bug in P</h2>
+<p>The issue we'll fix is #61383: The <code>teleport_cache_health</code> metric can get stuck with the wrong value after shutdowns or restarts. This bug is a classic concurrency issue. We have a single metric but multiple caches write to it, which can lead to the metric being clobbered.</p>
+<p>When working with formal methods, the first step is to model the current behavior.</p>
+<p>If we think about a <code>Cache</code> as a Finite State Machine (FSM). What states can it be in?</p>
+<ul>
+ <li><code>Init</code>: Set up the cache</li>
+ <li><code>Healthy</code>: The cache is running, connected to the backend, and healthy</li>
+ <li><code>Unhealthy</code>: The cache is running but isn't connected to the backend, making it unhealthy</li>
+ <li><code>Stopped</code>: The cache is closed and shut down, for example, during a reload</li>
+</ul>
+<p>What about the transitions? It can bounce between <code>Healthy</code> and <code>Unhealthy</code> and transition from either of those states to a <code>Stopped</code> state.</p>
+<p>Let's write a P model for this.</p>
+<pre><code>event eReport: (who: machine, healthy: bool);
+event eStop;
+event eDeregister: machine;
+event eSetHealth: bool;
+
+machine Cache \{
+    var metric: machine;
+
+    start state Init \{
+        entry (m: machine) \{
+            metric = m;
+            goto Healthy;
+        }
+    }
+
+    state Healthy \{
+        entry \{
+            send metric, eReport, (who = this, healthy = true);
+            announce eCacheHealth, (who = this, healthy = true);
+        }
+
+        on eSetHealth do (healthy: bool) \{
+            if (!healthy) \{
+                goto Unhealthy;
+            }
+        }
+
+        on eStop do \{
+            goto Stopped;
+        }
+    }
+
+    state Unhealthy \{
+        entry \{
+            send metric, eReport, (who = this, healthy = false);
+            announce eCacheHealth, (who = this, healthy = false);
+        }
+
+        on eSetHealth do (healthy: bool) \{
+            if (healthy) \{
+                goto Healthy;
+            }
+        }
+
+        on eStop do \{
+            goto Stopped;
+        }
+    }
+
+    state Stopped \{
+        entry \{
+            send metric, eDeregister, this;
+            announce eCacheDown, this;
+        }
+
+        ignore eStop;
+        ignore eSetHealth;
+    }
+}
+</code></pre>
+<p>The FSM only has a single state <code>Reporting</code> and has a single handler that waits for the <code>eReport</code> event, updates if it's healthy or not, and announces (to someone, more on this later) that the value of the cache has changed.</p>
+<h2>Specifying correctness with safety and liveness properties</h2>
+<p>Great, we've modeled the bug but have not said anything about what correct behavior is, which means we have not reproduced it yet. That's where the specification comes in.</p>
+<p>We write specifications (or a monitor) for how the system should work. In the formal verification world we do this through the specification of safety and liveness properties.</p>
+<p>So what does a specification look like? It's another FSM that monitors events being sent to it by the model and asserts either safety or liveness properties.</p>
+<pre><code>spec MetricEventuallyConverges
+    observes eCacheDown, eCacheHealth, eMetricChanged \{
+    // up is every running cache.
+    var up: set[machine];
+    // healthyUp is every running and healthy cache.
+    var healthyUp: set[machine];
+    var metric: bool;
+
+    start cold state Init \{
+        entry \{
+            goto Converged;
+        }
+    }
+
+    cold state Converged \{
+        on eCacheHealth do (r: (who: machine, healthy: bool)) \{
+            up += (r.who);
+            if (r.healthy) \{
+                healthyUp += (r.who);
+            } else \{
+                healthyUp -= (r.who);
+            }
+            check();
+        }
+
+        on eCacheDown do (who: machine) \{
+            up -= (who);
+            healthyUp -= (who);
+            check();
+        }
+
+        on eMetricChanged do (h: bool) \{
+            metric = h;
+            check();
+        }
+    }
+
+    hot state Diverged \{
+        on eCacheHealth do (r: (who: machine, healthy: bool)) \{
+            up += (r.who);
+            if (r.healthy) \{
+                healthyUp += (r.who);
+            } else \{
+                healthyUp -= (r.who);
+            }
+            check();
+        }
+
+        on eCacheDown do (who: machine) \{
+            up -= (who);
+            healthyUp -= (who);
+            check();
+        }
+
+        on eMetricChanged do (h: bool) \{
+            metric = h;
+            check();
+        }
+    }
+
+    fun check() \{
+        if (metric == expected()) \{
+            goto Converged;
+        } else \{
+            goto Diverged;
+        }
+    }
+
+    fun expected(): bool \{
+        return sizeof(up) == 0 || sizeof(healthyUp) &gt; 0;
+    }
+}
+</code></pre>
+<h2>Fault injection with non-determinism</h2>
+<p>Great, we have a model and a specification. However if you have been reading closely you might wonder, how do we now trigger a fault? Remember the <code>eSetHealth</code> event that would cause the <code>Cache</code> to flap? Someone has to send that event. Who was sending it?</p>
+<h2>Modeling the fix</h2>
+<p>We have one last thing to model now: the fixed metric.</p>
+<pre><code>machine Metric \{
+    var health: map[machine, bool];
+
+    start state Init \{
+        entry \{
+            goto Reporting;
+        }
+    }
+
+    state Reporting \{
+        on eReport do (r: (who: machine, healthy: bool)) \{
+            health[r.who] = r.healthy;
+            announce eMetricChanged, anyHealthy();
+        }
+
+        on eDeregister do (who: machine) \{
+            health -= who;
+            announce eMetricChanged, anyHealthy();
+        }
+    }
+
+    fun anyHealthy(): bool \{
+        var k: machine;
+
+        // If no cache is up, report healthy. This is a valid state
+        // and alternative to deleting this metric.
+        if (sizeof(health) == 0) \{
+            return true;
+        }
+
+        // If any cache is healthy, report healthy status.
+        foreach (k in keys(health)) \{
+            if (health[k]) \{
+                return true;
+            }
+        }
+
+        // If nothing is healthy, then report unhealthy.
+        return false;
+    }
+}
+</code></pre>
+<p>Notice the difference? We now track the health of each cache independently and aggregate health across all caches and announce the aggregated value. This prevents any one cache from clobbering the value of the metric.</p>
+<h2>Preventing regressions with property-based testing in Go</h2>
+<p>At this point we've modeled and reproduced the bug, written a fix, and even have a spec that verifies correct behavior. However all of this sits outside our implementation.</p>
+<p>To fix this in our implementation, let's start by writing a test that reproduces the bug. We can write a property-based test that uses StateMachineActions which is almost a 1-to-1 port of the P specification I wrote previously.</p>
+<h2>Are formal methods worth the cost?</h2>
+<p>Yes they are!</p>
+<p>We've now formally modeled and fixed a real bug! Yes it was a simple bug, but it does illustrate how powerful formal and semi-formal methods are for systems engineers.</p>
+<p>If you have ever spent time hunting down flaky tests, this will feel like cheating. You can catch bugs at design time instead of runtime!</p>
+<p>To front run the usual complaints about formal methods, the natural question will come up: won't this take a lot of time and cost a lot? Maybe. However, consider the cost of incorrectness:</p>
+<ul>
+ <li>The cost of incident response</li>
+ <li>The cost of paying down technical debt because we implemented an incorrect design</li>
+ <li>The time our teammates spend waiting on CI due to a flaky test</li>
+ <li>The cost to roll back a release</li>
+ <li>The cost in the loss of confidence in your product</li>
+</ul>
+<p>That's pretty expensive.</p>
+<p>In addition, over the past 12 months frontier models have gotten really good. You can now use Claude and Codex to teach you formal methods, help write formal models, and write property-based tests.</p>
+<p>This is why I am not sure the objections still hold true. However, all the benefits do continue to hold true.</p>
