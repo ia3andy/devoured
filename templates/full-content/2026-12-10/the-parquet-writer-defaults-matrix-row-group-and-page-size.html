@@ -1,0 +1,153 @@
+<h2>The Parquet Writer Defaults Matrix: Row Group and Page Size Defaults by Writer After the HDFS-Era Advice Was Retired</h2>
+<p>Parquet’s docs no longer prescribe one size. On Nov 24, 2026 the 8KB page-size advice was removed. A Nov 23 proposal replaces the 512MB to 1GB row-group rule with four trade-offs: pruning, parallelism, writer memory and footer size. Writers already disagree: parquet-java defaults to 128MB row groups, while Arrow C++ and arrow-rs default to 1Mi rows.</p>
+<p>That last sentence is the reason this page exists. Ask five engineers what row group size their lakehouse writes and you get five answers. Each one is right for the library that wrote the file. The same table, written by Spark on Monday and by a Python service on Tuesday, holds files with very different internal layouts. Query performance then differs in ways that are hard to trace back.</p>
+<p>The fixed recommendations in the official docs used to hide this. They gave everyone one number to point at. With those numbers retired, the useful reference becomes what each writer actually does by default, and what each default trades away. That’s what this matrix records. Every cell links back to code or documentation, and the version at the top tells you when it was checked.</p>
+<h2>What Changed in the Parquet Docs</h2>
+<p>Two changes landed within a week, both from Alkis Evlogimenos.</p>
+<p>The first was about pages. The Parquet configuration guide used to say “We recommend 8KB for page sizes.” PR #223 on the parquet-site repository, titled “Replace 8KB data page size recommendation with tradeoff guidance,” replaced that line. Andrew Lamb merged it on November 24, 2026. The new text treats page size as a trade-off. Smaller pages help point lookups because a reader decodes less data to reach one value. Larger pages cut metadata overhead and generally compress better. The guidance now tells you to start from your writer’s default and benchmark your own workload.</p>
+<p>The second is about row groups. On November 23, 2026, Alkis opened a discussion on the Parquet dev list titled “Update row group size recommendation.” The current guide recommends “512MB to 1GB row groups,” aligned with Hadoop Distributed File System (HDFS) blocks. His argument is that most Parquet data now lives in object storage, which has no blocks. The proposed replacement lists four trade-offs instead of a number and says plainly that no single size fits all workloads. He plans a PR in the same style as the page size change.</p>
+<p>Neither change alters the format. Files written yesterday read the same way today. What changed is the official advice, and with it the excuse to stop looking at your actual files.</p>
+<h2>Why the HDFS Rationale Stopped Holding</h2>
+<p>The 512MB to 1GB guidance made sense in its time. HDFS split files into large blocks, often 128 MB or 256 MB, and MapReduce or Spark scheduled one task per block. If a row group spanned two blocks, a reader had to fetch data from another node. Aligning row groups with blocks kept reads local and gave each task one clean unit of work.</p>
+<p>Object storage changed every part of that. Amazon S3, Azure Data Lake Storage, and Google Cloud Storage have no block layout that readers see. A reader fetches byte ranges over HTTP. Data locality doesn’t exist, because compute and storage are separate. Engines split work by row group or by byte range, not by storage block.</p>
+<p>What remains are costs that have nothing to do with blocks. Each HTTP request has latency. Each row group adds entries to the footer. Each buffered row group costs writer memory. The new guidance names these costs directly, which is better advice than a number tied to a storage system most people no longer run.</p>
+<h2>The Four Trade-offs</h2>
+<p>Here is how each force pushes on row group size, in plain terms.</p>
+<p><strong>Pruning.</strong> Every row group stores min and max statistics for each column. A reader with a filter like <code>WHERE event_date = '2026-11-30'</code> checks those statistics and skips row groups that can’t match. Smaller row groups mean tighter min and max ranges, so more skipping. This matters most when the file has no page index. With a page index, the reader prunes at page level inside a row group, and row group size matters less for pruning.</p>
+<p><strong>Parallelism.</strong> Many engines assign one unit of work per row group. A 1 GB file with one row group gives one task. The same file with eight row groups gives eight. Larger row groups mean fewer, bigger tasks. That’s fine when you have many files and poor when a query touches a few large files.</p>
+<p><strong>Writer memory.</strong> A writer buffers a full row group in memory, across every column, before it flushes. A 512 MB row group on a wide table means holding 512 MB of encoded data per open file. A writer with many open files, such as a partitioned streaming sink, multiplies that by the number of partitions it writes at once.</p>
+<p><strong>Footer size.</strong> The footer holds one metadata entry per column chunk, and there’s one column chunk per column per row group. A table with 2,000 columns and 100 row groups has 200,000 column chunk entries. Every reader must parse that footer before reading data. Many small row groups on wide schemas make footers large and slow.</p>
+<p>These forces pull in opposite directions. Pruning and parallelism favor smaller row groups. Memory and footer size favor larger ones. Any default is a position on that tension, and each library picked a different spot.</p>
+<h2>The Matrix</h2>
+<table>
+ <thead>
+  <tr>
+   <th>Writer (version checked)</th>
+   <th>Row group default</th>
+   <th>Row group unit</th>
+   <th>Data page size</th>
+   <th>Page row limit</th>
+   <th>Dictionary page limit</th>
+   <th>Page index by default</th>
+   <th>Default compression</th>
+  </tr>
+ </thead>
+ <tbody>
+  <tr>
+   <td>parquet-java (master README)</td>
+   <td>128 MB (<code>parquet.block.size</code>)</td>
+   <td>Bytes</td>
+   <td>1 MB</td>
+   <td>20,000 rows</td>
+   <td>1 MB</td>
+   <td>Yes (column and offset index)</td>
+   <td>Uncompressed</td>
+  </tr>
+  <tr>
+   <td>Iceberg Java writer (docs 1.12.0)</td>
+   <td>128 MB (<code>write.parquet.row-group-size-bytes</code>)</td>
+   <td>Bytes</td>
+   <td>1 MB</td>
+   <td>20,000 rows</td>
+   <td>2 MB</td>
+   <td>Inherits parquet-java</td>
+   <td>zstd</td>
+  </tr>
+  <tr>
+   <td>Arrow C++ via PyArrow (<code>write_table</code>)</td>
+   <td>1,048,576 rows (capped at 64Mi)</td>
+   <td>Rows</td>
+   <td>1 MB</td>
+   <td>20,000 rows</td>
+   <td>1 MB</td>
+   <td>No (<code>write_page_index=False</code>)</td>
+   <td>Snappy</td>
+  </tr>
+  <tr>
+   <td>arrow-rs <code>parquet</code> crate (60.2.0)</td>
+   <td>1,048,576 rows, no byte cap by default</td>
+   <td>Rows</td>
+   <td>1 MB</td>
+   <td>20,000 rows</td>
+   <td>1 MB</td>
+   <td>Yes (page-level statistics, offset index on)</td>
+   <td>Uncompressed</td>
+  </tr>
+  <tr>
+   <td>DuckDB (docs 2.0, <code>COPY TO</code>)</td>
+   <td>122,880 rows</td>
+   <td>Rows</td>
+   <td>Not documented as a single default</td>
+   <td>Not documented</td>
+   <td><code>ROW_GROUP_SIZE / 5</code> entries</td>
+   <td>Not documented</td>
+   <td>Snappy</td>
+  </tr>
+ </tbody>
+</table>
+<h2>Bytes vs Rows: Why the Defaults Don’t Compare Directly</h2>
+<p>The table hides a problem in the “unit” column. Two of the writers size row groups in bytes. Three size them in rows. Those are different quantities, and the conversion depends on your data.</p>
+<p>Take a narrow table with five integer columns. One row encodes to maybe 20 bytes before compression. A 1,048,576-row group is then around 20 MB. That’s about one sixth of parquet-java’s 128 MB default.</p>
+<p>Now take a wide table with 300 columns, many of them strings. One row encodes to several kilobytes. The same 1,048,576-row group can reach multiple gigabytes in memory. That’s far past parquet-java’s default and well past what a writer can comfortably buffer.</p>
+<p>So “PyArrow writes smaller row groups than Spark” is true for narrow tables and false for wide ones. Row-count defaults give consistent row counts and wildly varying byte sizes. Byte defaults give consistent sizes and varying row counts. Neither is wrong. Comparing them directly is.</p>
+<p>This also explains a common surprise. Someone writes a wide table from Python with defaults, then sees writer memory spike. The row-count default didn’t account for row width. Setting <code>row_group_size</code> explicitly, or using a writer with a byte limit, fixes it.</p>
+<h2>The Page Defaults Agree More Than You’d Expect</h2>
+<p>Page settings show much more agreement. Every writer that documents it targets about 1 MB data pages, and every one of those also caps pages at 20,000 rows.</p>
+<p>The row cap matters more than it looks. Without it, a column of small values such as booleans or small integers can pack millions of values into one 1 MB page. A point lookup then decodes the whole page to find one value. The 20,000-row limit bounds that cost and keeps page index entries useful for skipping.</p>
+<p>The 8KB advice that was removed sat far from every writer’s real default. It came from a period when pages lined up with disk pages for random access. Modern writers settled near 1 MB because object storage reads favor larger sequential ranges and because page headers and index entries cost space. The removed line described almost nobody’s actual files.</p>
+<h2>Mapping the Trade-offs to Iceberg Table Properties</h2>
+<p>If you write Parquet through Iceberg, you control most of this with table properties instead of writer code. That’s good, because the settings stay with the table rather than with whichever job happens to write it.</p>
+<p>Here’s a Spark SQL example that sets explicit values on a wide, filter-heavy table:</p>
+<pre><code>ALTER TABLE lake.analytics.events SET TBLPROPERTIES (
+  'write.parquet.row-group-size-bytes' = '67108864',   -- 64 MB row groups
+  'write.parquet.page-size-bytes'      = '1048576',    -- 1 MB pages
+  'write.parquet.page-row-limit'       = '20000',      -- cap rows per page
+  'write.parquet.dict-size-bytes'      = '2097152',    -- 2 MB dictionary limit
+  'write.target-file-size-bytes'       = '536870912',  -- 512 MB files
+  'write.parquet.compression-codec'    = 'zstd'
+);</code></pre>
+<h2>Inspecting Your Own Files</h2>
+<p>The best part of the new guidance is the instruction to benchmark your own workload. You can’t do that without seeing what your files actually contain. This PyArrow script prints the row group layout of one file:</p>
+<pre><code>import pyarrow.parquet as pq
+
+def describe(path: str) -&gt; None:
+    f = pq.ParquetFile(path)
+    md = f.metadata
+    print(f"file: \{path}")
+    print(f"created_by: \{md.created_by}")
+    print(f"rows: \{md.num_rows}  row_groups: \{md.num_row_groups}  columns: \{md.num_columns}")
+    print(f"footer bytes (serialized): \{md.serialized_size}")
+    for i in range(md.num_row_groups):
+        rg = md.row_group(i)
+        compressed = sum(rg.column(j).total_compressed_size for j in range(rg.num_columns))
+        print(f"  rg \{i}: rows=\{rg.num_rows} "
+              f"uncompressed=\{rg.total_byte_size / 2**20:.1f} MiB "
+              f"compressed=\{compressed / 2**20:.1f} MiB")
+    col = md.row_group(0).column(0)
+    print(f"page index present: \{col.has_column_index and col.has_offset_index}")
+
+describe("part-00000.parquet")</code></pre>
+<h2>Compression Defaults Differ Too</h2>
+<p>The compression column of the matrix deserves its own section, because it changes file size more than row group size does.</p>
+<p>parquet-java and arrow-rs default to no compression at the library level. That surprises people, because files written by Spark are almost always compressed. Spark and other engines set a codec on top of the library default. Iceberg’s Java writer defaults to zstd. PyArrow and DuckDB default to Snappy.</p>
+<h2>Compaction Is the Layout Equalizer</h2>
+<p>If your table already holds files from several writers, you don’t need to fix every writer before you fix the table. Iceberg’s data file rewrite writes new files with the table’s current properties. Set the properties first, then compact.</p>
+<h2>Choosing Values Without a Rule of Thumb</h2>
+<p>With the fixed numbers gone, here is a practical way to pick values.</p>
+<ol>
+ <li><strong>Start from what your engine’s writer does by default.</strong> Use the matrix to know what that is.</li>
+ <li><strong>Check whether your files have a page index.</strong> If they do, page-level pruning handles selective filters, and you can favor larger row groups for lower footer and memory cost. If they don’t, and you can’t turn it on, smaller row groups give you more pruning.</li>
+ <li><strong>Check the schema width.</strong> Wide schemas punish many small row groups through footer size. Narrow schemas tolerate them.</li>
+ <li><strong>Check how many files each query touches.</strong> Queries that hit a few large files need more row groups per file for parallelism. Queries that hit thousands of files already have plenty of parallel work.</li>
+ <li><strong>Check writer concurrency.</strong> Partitioned streaming writers keep many files open. Their memory budget caps row group size.</li>
+ <li><strong>Benchmark one change at a time.</strong> Rewrite a partition with new settings, run your real queries, and compare.</li>
+</ol>
+<h2>Failure Modes</h2>
+<p><strong>Mixed writers, mixed layouts.</strong> Spark writes 128 MB row groups and a Python service writes 1Mi-row groups to the same table. Warning sign: query time varies by partition or by date range for the same query shape. Fix: set Iceberg table properties, route Python writes through a writer that honors them, or compact regularly so one layout wins.</p>
+<p><strong>Writer out-of-memory on wide tables.</strong> A row-count default on a wide schema creates row groups that don’t fit in memory. Warning sign: memory spikes or crashes in Python or Rust writers on wide tables only. Fix: set an explicit row group size, or use a byte limit where the writer offers one.</p>
+<p><strong>Footer bloat.</strong> Small row groups on a schema with thousands of columns. Warning sign: slow file open times even for queries that read one column. Fix: larger row groups, or fewer columns per table.</p>
+<p><strong>No page index where you assumed one.</strong> Default PyArrow files carry no page index. Warning sign: selective queries read whole row groups. Fix: set <code>write_page_index=True</code>, or rewrite those files through a writer that writes indexes.</p>
+<p><strong>Silent default changes.</strong> A library upgrade changes a default and new files look different. Warning sign: file sizes or row group counts change after a dependency bump. Fix: set every value you care about explicitly.</p>
+<h2>Conclusion</h2>
+<p>The Parquet community retired two fixed recommendations in one week, and that’s a healthy change. A page size from the era of disk pages and a row group size from the era of HDFS blocks described almost no modern files. The replacement guidance is honest. It names the trade-offs and asks you to measure.</p>
+<p>Measuring starts with knowing your writer’s defaults. Today they disagree on units, row group sizes, page indexes, and compression. If your lakehouse has more than one writer, your tables already carry more than one layout. Use the matrix to see which, inspect your files to confirm it, and set the values you care about as Iceberg table properties so they stop depending on which job ran last.</p>

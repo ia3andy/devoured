@@ -1,0 +1,106 @@
+<p>DeepSeek released one of the most important <a href="https://arxiv.org/abs/2608.25512">papers</a> of 2026 and as far as I can tell, none of the major harnesses on the market have taken its central idea seriously.</p>
+<p>The paper, <em>A Programming Paradigm for Spatiotemporal Composability</em>, introduces the concept of <strong>spatiotemporal composability</strong>. It's a rather complicated paper, but the practical idea is straightforward: <em>everything in the harness is a plugin.</em></p>
+<p>To get a deeper understanding of the framework, I ported the <a href="https://github.com/cordiverse/cordis">Cordis</a> library from TypeScript to Python as <a href="https://github.com/os-monov/pydis">Pydis</a>, <em>which is open source and available for you to explore.</em></p>
+<pre><code>harness = await (
+    Harness()
+    .plugin(Sessions)
+    .plugin(Projection)
+    .plugin(SystemPrompt)
+    .plugin(Tools)
+    .plugin(ToolCalls)
+    .plugin(LlmRuntime)
+    .plugin(RampRouter, provider_settings)
+    .plugin(Loops)
+    .plugin(Swarms)
+    .build()
+)
+
+try:
+    session = harness.sessions.create(
+        "demo", provider="ramp-router", model=model
+    )
+    result = await session.run("Explain composability.")
+finally:
+    await harness.aclose()</code></pre>
+<p>In the code above, you can see that every part of the harness is composable. More importantly, new functionality can be added independently <em>of other existing plugins.</em></p>
+<p>This is an opinionated explanation of why you, as a leader, should care about this and what it means for running your team or business.</p>
+<h2>Product vs. Harness</h2>
+<p>For context, my name is Alex and I lead Laminar, Ramp's custom harness and managed agents platform. Today, our platform runs millions of sessions a day across 100+ agents, including our biggest ones: <a href="https://ramp.com/stack">Stack</a>, <a href="https://ramp.com/inspect">Inspect</a>, and of course <a href="https://ramp.com/glass">Glass</a>. I spend a lot of time working with these teams to make sure they have the primitives to build whatever product experience they want without fighting the runtime.</p>
+<p>One of the biggest mistakes people make is perceiving Codex or Claude Code as the entire "harness", as if a product and its harness are the same thing. They aren't.</p>
+<p>A harness is the headless for-loop that owns the runtime underneath, ensuring that durability, tool execution, context, and the core primitives for building an agent run smoothly. A product team, on the other hand, leverages those primitives to build the specific experiences they want.</p>
+<p>Even though Salesforce relies on a database and a huge amount of its value comes from properly storing customer data, you would never refer to Salesforce as a "database". Separating the two creates a clear separation of concerns, and when you're investigating an agent's trajectory, you need to know which layer is responsible so that you can fix the right thing.</p>
+<p>More importantly, if the product team is trying to build something new, the harness itself might have a gap, like pausing a loop for an approval or steering a subagent mid-turn. Rather than hacking around this at the product layer, owning Laminar lets us extend the harness natively to support whatever we are trying to push for in our products.</p>
+<h2>Prepare for the Unexpected</h2>
+<p>One of the best and worst parts of building in the world of AI is that only a handful of people know what happens next. So when the ground keeps moving underneath you, where should you invest engineering time?</p>
+<p><strong>You invest in a harness that makes changing your mind cheap.</strong></p>
+<p>Half of what we build in harnesses today will either be obsolete with better models or replaced by better patterns. For example, you might spend weeks:</p>
+<ul>
+ <li>Rewriting compaction logic, only for 10M-token context windows to make it unnecessary.</li>
+ <li>Building Code Mode to orchestrate tool calls in a script, only for models to natively emit DAGs of parallel tool calls.</li>
+ <li>Debating how to orchestrate swarms (leader/follower, distributed, parallel), only for one stronger model to beat all of them.</li>
+</ul>
+<p>You shouldn't have to rebuild your architecture every time the models get better. You should be able to swap out a plugin, measure performance, and keep building. Investing in this architecture is how Ramp keeps its agents, including Glass, moving as fast as the models do.</p>
+<h2>Many teams, One harness is Hard</h2>
+<p>In an enterprise setting, dozens (if not hundreds) of teams will build agents across a variety of domains, including support, finance, ops, and sales. They should run on a shared harness so that as the platform gets better and gains new capabilities, every team benefits automatically.</p>
+<p>Sharing a foundation doesn't mean every team needs the same behavior. If you've ever built software, you know that the last 20% is the hardest and arguably the most important. If you take an off-the-shelf harness, you get something working fast, and then hit a wall the moment you need it to do something bespoke to your organization. Your requirements don't fit the built-in behavior, and the harness doesn't have the flexibility you need. You send feedback to your vendor, and they tell you, "It's on the roadmap."</p>
+<p><a href="https://x.com/levie/status/2127123010494865813">Aaron Levie</a> put it well:</p>
+<blockquote>
+ <p>Platforms will emerge for solving agent swarms and background agents in almost every domain of work. There will certainly be overlap architecturally between these systems, but there is a ton of domain depth and custom implementation required for each vertical.</p>
+</blockquote>
+<p>With a plugin-based harness, your team can write, test, and ship that last 20% on top of the shared platform without waiting on anyone else. When a plugin is useful beyond one team, anyone in the company can adopt it. <em>Subtly important, the code your engineers write stays proprietary instead of becoming another feature on a vendor's roadmap.</em></p>
+<h2>What building a plugin looks like</h2>
+<p>Say your company runs a shared base harness (<code>Sessions</code>, <code>Projection</code>, <code>Tools</code>, <code>LlmRuntime</code>, <code>Loops</code>) with default platform-managed persistence. It already encrypts data at rest and in transit, but the platform team still holds the keys and owns the shared database.</p>
+<p>Now imagine leadership is working on an M&amp;A deal with Legal and HR. Their chat application has access to highly sensitive documents, so sensitive that the payloads can't live in the shared database at all, and no platform engineer should ever be able to read them. They need every session encrypted with an AWS KMS key that <em>their</em> team controls, stored in a separate, isolated data store (like a dedicated S3 bucket). They should be able to add this functionality without affecting any other sessions or agents on the platform.</p>
+<p>A plain tool can't do this, as it requires refactoring how the runtime persists state. With a plugin architecture, <code>persistence</code> is just a service slot, so the team writes a plugin that swaps out the default database for their own storage and layers KMS encryption on top:</p>
+<pre><code>import os
+import boto3
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from pydis.core import Context, Service
+from pydis.plugins.sessions import Session
+
+
+class EncryptedSessions(Service):
+    provide = "persistence"
+    requirements = ("sessions",)
+
+    def __init__(self, ctx: Context, config: dict):
+        super().__init__(ctx)
+        self.key_arn = config["kms_key_arn"]
+        self.store = config["data_store"]
+        self.kms = boto3.client("kms")
+
+    async def save(self, session: Session) -&gt; None:
+        key = self.kms.generate_data_key(KeyId=self.key_arn, KeySpec="AES_256")
+        nonce = os.urandom(12)
+        ciphertext = AESGCM(key["Plaintext"]).encrypt(
+            nonce, serialize_events(session.events), None
+        )
+        await self.store.put(
+            session.id,
+            \{"encrypted_key": key["CiphertextBlob"], "nonce": nonce, "ciphertext": ciphertext},
+        )
+
+    async def load(self, session_id: str) -&gt; Session:
+        record = await self.store.get(session_id)
+        data_key = self.kms.decrypt(CiphertextBlob=record["encrypted_key"])["Plaintext"]
+        payload = AESGCM(data_key).decrypt(record["nonce"], record["ciphertext"], None)
+        return self.ctx.sessions.restore(session_id, deserialize_events(payload))</code></pre>
+<p>Wiring this plugin into the harness is then just a one-line change:</p>
+<pre><code>harness = await (
+    Harness()
+    .plugin(Sessions)
+    .plugin(Projection)
+    .plugin(Tools)
+    .plugin(LlmRuntime)
+    .plugin(Loops)
+    ### simple, one-line change
+    .plugin(
+        EncryptedSessions,
+        \{"kms_key_arn": LEGAL_KMS_KEY_ARN, "data_store": LEGAL_S3_BUCKET},
+    )
+    .build()
+)</code></pre>
+<h2>Your company deserves a state-of-the-art harness</h2>
+<p>Business leaders like <a href="https://www.microsoft.com/en-us/investor/events/fy-2027/latest-from-satya">Satya Nadella</a> and <a href="https://www.iconiq.com/videos/palo-alto-networks-ceo-nikesh-arora-on-where-ai-goes-next">Nikesh Arora</a> have been arguing that companies need to control their intelligence and become less dependent on someone else's models. I believe the same argument applies to harnesses. Yes, the model generates responses, but the harness is what turns that intelligence into actual work. <strong>And every company deserves a headless, state-of-the-art harness that adapts to how they actually work.</strong></p>
+<p>After working with LLMs for the last four years, I've learned to stop burying the model call under unnecessary abstractions. In the same way there's something beautiful about <code>db.insert()</code>, there's something incredibly beautiful about the simplicity of <code>llm.generate()</code>. Your harness should be no different. It should be legible, reverse-engineerable, and every abstraction you add on top of it needs to earn its place.</p>
+<p>Ultimately, this legibility unlocks something bigger. Most companies will not staff a dedicated platform team to build and maintain a custom harness from scratch, even if they want all of the benefits. But when the harness is clean and every plugin has a clear boundary, an engineer is not the only person capable of writing them. Imagine Glass adapting to your business in real time, writing, testing, and storing custom plugins on your company's behalf as your workflows, tools, and SOPs evolve.</p>

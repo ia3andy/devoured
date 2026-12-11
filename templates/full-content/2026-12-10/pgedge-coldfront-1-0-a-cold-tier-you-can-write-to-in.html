@@ -1,0 +1,87 @@
+<h1>pgEdge ColdFront 1.0: a cold tier you can write to in Postgres (yes, really)</h1>
+<p>I'm excited to announce <strong>release 1.0.0</strong> of <strong>ColdFront</strong>: transparent hot and cold data tiering for PostgreSQL.</p>
+<p>I started building ColdFront because I wanted to move cold data out of Postgres and into an open lakehouse format without taking on a sprawling stack of moving parts to do it. Now that 1.0.0 is out, this is a good point to write down why we built it, how it works, and what building it taught us.</p>
+<h2>Why build this?</h2>
+<p>Cold data tends to sit on expensive storage. By cold data, we mean data that sits around and isn't accessed all that much, or at all. Even if nobody has queried it in months, it can't leave: there are retention guarantees to fulfil, for business or legal reasons. So it stays in the database, and the database lives on expensive storage, while the queries that run all day only ever look at the last few weeks.</p>
+<p>So why not move the part of the database that doesn't need to be on hot storage into something else? For a lakehouse that splits your data between a hot tier and a cold tier, the natural choice of format is <strong>Apache Iceberg</strong>: it's open, and any engine can read and write it, so there is no lock-in.</p>
+<p>This is where I found myself a few months back. If you wanted to do this before ColdFront, what were your options? You could use a proprietary service, a walled garden if you want, where your data doesn't really belong to you, because exporting it isn't all that easy: those services don't like that. Or you could build it yourself out of separate components, which means you would then have many components to run, and of course keep alive, because that's a basic part of a production system. The pieces were already there; they just weren't assembled. So we wrote the assembly, and the assembly layer is quite slim.</p>
+<h2>Design philosophy: KISS / UNIX</h2>
+<p>The design philosophy is very much the UNIX philosophy, plus KISS (Keep It Simple and Sweet ): a few moving parts, and each of those parts does one thing and does it well.</p>
+<ul>
+ <li><strong>PostgreSQL</strong>, of course: your tables, your queries. ColdFront doesn't fork Postgres or require patches to it; it runs on stock community PostgreSQL 16, 17 and 18.</li>
+ <li><code>pg_duckdb</code> is the extension that embeds the <strong>DuckDB</strong> analytics engine, and it also, very conveniently, performs the I/O on Iceberg files. It sits in-process, so there's no separate daemon to keep running.</li>
+ <li><strong>Lakekeeper</strong> is our preferred open source Iceberg catalog, keeping track of the Iceberg files over the standard REST catalog protocol.</li>
+ <li><strong>Any object store</strong> holds the cold data: S3, GCS, Azure, or any S3-compatible storage, including on-prem in your own infrastructure.</li>
+ <li><strong>ColdFront orchestrates all of this.</strong></li>
+</ul>
+<p>Why orchestrate? Because what we want is transparency: it should work in a way that essentially tricks you into thinking your data is still in Postgres, even though it lives on cheaper object storage elsewhere. What I'm quite proud of is that both tiers stay queryable and inspectable, meaning you can read and write each tier separately, even without ColdFront in the middle. There's no opaque storage engine that takes your data, chops it up into blocks and puts them on some server you don't have access to. It's plain Postgres and plain Iceberg.</p>
+<p>One caveat: most of the projects working in this area now depend on the same two things, Iceberg for the format and DuckDB for the engine. That's a shared dependency across the whole ecosystem rather than something specific to ColdFront. It's a reasonable choice, but worth being aware of.</p>
+<h2>How does it work?</h2>
+<p>Nothing in your application needs to change; that's what transparency means here. You keep the same relation name and your existing SQL. A view substitutes your original table, and it performs a <code>UNION</code> of the hot data that lives in Postgres and the cold data that lives on Iceberg. The small ColdFront extension directs each read and write to the correct tier, detecting the tier from the predicates in your query. A <code>WHERE</code> clause that only concerns recent data never goes near object storage, and normal partition pruning applies; if it reaches further back, <code>pg_duckdb</code> reads the cold Parquet and the results from both tiers are combined.</p>
+<pre><code>-- One table name. Recent rows are in a Postgres partition;
+-- older rows are Iceberg files out on object storage.
+-- You don't have to know or care which is which:
+SELECT date_trunc('month', created_at) AS month,
+       count(*),
+       sum(amount)
+FROM   transactions
+WHERE  created_at &gt;= now() - interval '7 years'
+GROUP  BY 1
+ORDER  BY 1;</code></pre>
+<p>The hot tier is native Postgres range partitions, as you would expect. The cold tier is Parquet files on Iceberg, partitioned by month or by day to match the hot table, and handled entirely through <code>pg_duckdb</code>. The first query in a session that touches the cold tier automatically attaches the Iceberg catalog, once per session, so there's no <code>SET</code> statement or function call to add to your code.</p>
+<p>The engine reading the cold tier is DuckDB, which was built for analytics, so data warehouse queries work on it too: the cold tier successfully runs all 99 queries of the <strong>TPC-DS</strong> benchmark.</p>
+<p>Then there's another small component, the <strong>archiver</strong>, which you put on a cron job. It examines your partitions and moves the ones that fall below your watermark for what "old" means into the cold tier; it also creates upcoming partitions ahead of time, and can optionally expire data once it's past a retention period. Most of the configuration comes down to two policies: how long data stays hot, and when (or whether) it eventually expires. The configuration is stored in the database itself, alongside what gets backed up, so there's nothing to set up again in a disaster recovery scenario.</p>
+<p>Archiving runs against a live table. The archiver first installs a capture trigger, so anything written to a partition while it's being tiered doesn't get lost; when the copy is done, that delta is replayed, and a very short lock switches the table name around, turning the table into the view. The lock is extremely short because it's just metadata in the Postgres catalog: your application can keep using the table while it's being archived and tiered. And if a run doesn't succeed the first time, you can safely run it again as many times as you want.</p>
+<h3>Two modes, one SQL interface</h3>
+<p><strong>Tiered mode</strong> we've covered: recent rows live in Postgres, older rows go to Iceberg.</p>
+<p><strong>Decoupled mode</strong> is what makes the distributed story compelling. Here data goes into Iceberg from the first row you write: no data ever stays in Postgres tables, and Postgres only holds a thin view that lets you read and write it. Every write goes directly to Iceberg. This works on vanilla single-primary Postgres, where the standby nodes can read from the object store directly; and with an active-active system such as <strong>pgEdge Spock</strong>, you can just keep adding Postgres nodes to scale out. A total decoupling of storage and compute, with no custom code and no fork of Postgres. I think that's really pretty.</p>
+<p>Both modes coexist in one database, chosen per table at creation time.</p>
+<h2>A cold tier you can write to (yes, really)</h2>
+<p>This is the feature people ask about first, and not one you come across often, especially with transparent Postgres access. What's the use case? Say your auditors are certifying old data and need to put a check mark against the rows they've signed off. Or a GDPR data erasure request comes in, and the data to be deleted has to be eradicated from everywhere, including your backups. Usually that means going back into files that are months or years old and performing a dump and restore: rehydrate the database with the row missing, move the data to the cold tier again, then take a fresh backup that doesn't contain the row. This is too complicated. Why not just send the statement directly to the Iceberg tier?</p>
+<pre><code>DELETE FROM transactions WHERE customer_id = 90210;</code></pre>
+<p>It's a simple <code>DELETE FROM</code>, or <code>UPDATE</code>, totally transparent, and it works as if the data were in the live Postgres table. <code>MERGE</code> is supported too, on Postgres 17 and later, and <code>COPY ... FROM</code> loads rows through the view.</p>
+<h2>Iceberg tables you already have</h2>
+<p>ColdFront doesn't have to be the one that created the table. If a table already exists in your Iceberg catalog, whichever engine wrote it, one function call gives it a Postgres view:</p>
+<pre><code>SELECT coldfront.adopt_iceberg_table('public', 'orders', 'lake');</code></pre>
+<p>The schema comes from the catalog (columns with types Postgres has no equivalent for, such as structs or maps, are rejected), and from then on the table reads like any other decoupled table. Adoption is read-only by default, and passing <code>p_writable =&gt; true</code> makes the same <code>INSERT</code>, <code>UPDATE</code> and <code>DELETE</code> work on it. When you're done, <code>coldfront.release_iceberg_table()</code> hands the table back with every row still in place.</p>
+<h2>Inside the extension</h2>
+<p>The ColdFront extension does most of its work in one C hook (<code>post_parse_analyze</code>) that sees every statement you send to Postgres. If the statement doesn't concern a table registered with ColdFront, there's a fast path out: it does nothing and doesn't affect the rest of your database.</p>
+<p>For a registered table, DML on the view becomes one <code>duckdb.raw_query()</code> call underneath, and a write that commits results in exactly one Iceberg snapshot. There are no <code>INSTEAD OF</code> triggers taking care of things after the fact, and, most importantly, nothing in our extension makes its own HTTP calls: the catalog is reached through <code>pg_duckdb</code> and its Iceberg extension. An <code>INSERT ... SELECT</code> streams rows straight into the Iceberg writer. A consequence of doing it this way is that <code>ROLLBACK</code> also works, because an Iceberg transaction equals a Postgres transaction here: DuckDB's transaction is tied to the Postgres transaction that called it. DDL works too, through a second hook (<code>ProcessUtility</code>): an <code>ALTER TABLE</code> is mirrored to the Iceberg tier, while <code>DROP</code> and <code>TRUNCATE</code> on the cold tier are blocked by design.</p>
+<h2>The hard part: multi-writer correctness</h2>
+<p>This is the part most tiering discussions skip. With multiple Postgres nodes writing, you still have only one Iceberg catalog and one storage bucket. An Iceberg commit is an update of a metadata pointer in the catalog, so when two writers attempt to commit at once, the catalog accepts one of them, and the other gets an HTTP <code>409 Conflict</code> error: sorry, you don't have the current metadata version, someone committed before you, please retry. In case you haven't recognised it, this is optimistic concurrency, and it means retrying in the application. That isn't very transparent, and it gets painful with a mesh of writers. So, in order to avoid retrying: what if there was never a collision in the first place?</p>
+<p>This is a distributed mutual exclusion problem, and it was solved long ago by a legendary programmer, Leslie Lamport, with the <strong>bakery algorithm</strong>: you take a number at the bakery counter, and the lowest number gets served. ColdFront implements a variation of it, with the performance improvement of deferred replies by <strong>Ricart and Agrawala</strong>:</p>
+<ul>
+ <li>Every write destined for the cold tier takes a <strong>claim</strong> on the table: you take a ticket (a <strong>Snowflake ID</strong>) and wait your turn.</li>
+ <li>Claims and acknowledgements are just rows, replicated to all nodes by the Spock mesh.</li>
+ <li>When your ticket is the lowest, you commit, but only if every live peer has acknowledged your claim.</li>
+ <li>A peer with a lower ticket than yours acknowledges after its own commit.</li>
+ <li>A dead peer is handled by a liveness check that keeps the bakery from waiting forever: unresponsive peers count as having acknowledged, and they catch up when they come back into the mesh.</li>
+</ul>
+<h3>The DuckDB patch: async Parquet upload</h3>
+<p>There's one more thing to think about: uploading a Parquet file is slow, but the commit is just a short HTTP <code>POST</code> to the catalog. With stock <code>duckdb-iceberg</code>, upload and commit both happen inside the ticket, so every writer has to wait for every other writer to finish its upload, which isn't great. So we wrote a patch to <code>duckdb-iceberg</code> for this: an append (an <code>INSERT</code>, a <code>COPY</code>, the archiver's exports) uploads first, and grabs the ticket only for the duration of the commit. Because the commit refreshes the table metadata inside the ticket, nothing can have changed in the catalog underneath it: the upload becomes asynchronous, while the catalog commit itself, the one short step that cannot be concurrent, stays serialised.</p>
+<h2>Trust nothing: verify with TLA+</h2>
+<p>Our approach here was to trust nothing, because distributed correctness is hard to intuit, even for people who do this for a living. So we used another of Lamport's brilliant inventions, <strong>TLA+</strong>, and modelled the protocol in PlusCal. The TLC model checker explores every possible interleaving of <em>N</em> writers, including crashes that CI can't easily replicate, and this caught problems that had been missed in code inspection.</p>
+<p>To make sure the safety properties actually have teeth, we also modelled deliberate races as sanity checks, and TLC caught every one of them.</p>
+<h2>Vector search on cold data</h2>
+<p>I'm a bit proud of this one. If you're familiar with the IVF (inverted file) indexing technique: this is IVF without building an index.</p>
+<ul>
+ <li><strong>pgvector</strong> columns are just numbers, so they tier like any other column, and the <code>pgvector</code> distance operators work on both tiers.</li>
+ <li>The centroids of the vector clusters go in a tiny Postgres table: on the order of megabytes, for terabytes of data.</li>
+ <li>Each row written to Parquet is assigned to a cluster, and the row knows its own cluster ID. The files are sorted by cluster.</li>
+ <li>The row groups in the Parquet files effectively act as inverted lists, and DuckDB's pushdown just skips through most of the file, straight to the correct cluster.</li>
+</ul>
+<h2>What building it taught us</h2>
+<p><strong>Wiring together existing engines beats building your own, but you live with their constraints.</strong> Most of the real work wasn't the archiving; it was making those constraints invisible at the query layer, so the limitations of each component don't show up in the SQL you write. When it's working, you don't notice it's there, which is the goal.</p>
+<p><strong>Test-driven development from the start was worth it.</strong> All of this code was developed as TDD: first the test for the guarantee the code should fulfil, and the test doesn't pass until the guarantee is fulfilled. Every reported bug becomes a new test, and the mesh runs put the protocol that the formal model verifies through concurrent writers on three real nodes. For a project meant to hold data you can't afford to lose, relying on the tests beats relying on confidence.</p>
+<h2>What's next?</h2>
+<ul>
+ <li><strong>Read and write performance</strong>, always. There are some numbers already, but the aim is figures that have been tested and understood rather than ones that just look good.</li>
+ <li><strong>Smarter ways to tier the data and partition it.</strong></li>
+</ul>
+<p>ColdFront is open source under the <strong>PostgreSQL Licence</strong>. The docs, a guided walkthrough with copy-pasteable commands for every mode, the architecture notes and the TLA+ models are all in the repo.</p>
+<ul>
+ <li><strong>Documentation:</strong> <strong>docs.pgedge.com/coldfront</strong></li>
+ <li><strong>Code:</strong> <strong>github.com/pgEdge/coldfront</strong></li>
+ <li><strong>Webinar:</strong> <strong>youtube.com/watch?v=rChqlAShGVg</strong></li>
+ <li><strong>Walkthrough video:</strong> <strong>youtube.com/watch?v=FKzi-lbcVi4</strong></li>
+</ul>
