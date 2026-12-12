@@ -1,0 +1,95 @@
+<h1>Scale Coding Agents with Amazon Ergo on NVIDIA Vera Rubin and NVIDIA Blackwell</h1>
+<p>Serve more coding-agent workloads at the same per-user token rate with Amazon Ergo on NVIDIA Vera Rubin NVL72.</p>
+<h2>AI-Generated Summary</h2>
+<ul>
+ <li>Amazon Ergo is a 1.1 trillion parameter mixture-of-experts model with 55 billion active parameters per token and a 1 million token context window, designed for agentic coding and long-horizon agent tasks.</li>
+ <li>Hybrid sliding-window and global attention across 64 layers limits KV cache growth, while sparse expert routing activates only 8 of 256 experts per token plus one shared expert.</li>
+ <li>NVIDIA collaborated with RadixArk and the SGLang team to optimize inference on Blackwell and Vera Rubin platforms, reducing token generation latency, expert communication overhead, and repeated context processing through fused kernels and CUDA graphs.</li>
+ <li>On Vera Rubin NVL72, Ergo achieves up to 89,500 tokens per second per GPU and 6.5 million tokens per second system-wide, delivering up to 10x the per-GPU throughput and 6x the tokens per dollar compared with GB300 NVL72.</li>
+ <li>Developers can serve Ergo using SGLang or vLLM recipes, deploy with the experimental NVIDIA SGLang Model-Free NIM container, and scale agentic workloads with NVIDIA Dynamo KV-aware routing and disaggregated serving.</li>
+ <li>Post-training support includes NVIDIA NeMo AutoModel for checkpoint conversion and distributed fine-tuning, NeMo RL for GRPO reinforcement learning, and RadixArk Miles and SkyRL frameworks for LoRA-based RL using SGLang and vLLM respectively.</li>
+</ul>
+<h3>Next Steps</h3>
+<ul>
+ <li>Download Amazon Ergo from Hugging Face under the Amazon Ergo Open-Weights License.</li>
+ <li>Explore the SGLang Ergo cookbook to generate launch commands for your platform and deployment size.</li>
+ <li>Try the NVIDIA SGLang Model-Free NIM container to evaluate Ergo without building a custom serving container.</li>
+</ul>
+<p>Long-running coding tasks require an agent to work across source files, consult documentation, and repeatedly edit and test its changes. Serving many of these agents means keeping individual sessions responsive while sustaining high total throughput.</p>
+<p>Amazon Ergo, a new open-weights model from Amazon Frontier Model Research, is built for software engineering and long-running agentic workflows. It has 1.1 trillion total parameters, 55 billion active parameters per token, and a context window of up to 1 million tokens.</p>
+<p>NVIDIA engineers worked with RadixArk and the SGLang team to reduce GPU execution overhead, improve communication across GPUs during expert execution, and reuse cached context across agent turns. This post explains those optimizations, examines their performance, and shows where to find recipes for post-training and serving Ergo on NVIDIA platforms.</p>
+<table>
+ <thead>
+  <tr>
+   <th>Specification</th>
+   <th>Amazon Ergo</th>
+  </tr>
+ </thead>
+ <tbody>
+  <tr>
+   <td>Modality</td>
+   <td>Text</td>
+  </tr>
+  <tr>
+   <td>Total/active parameters</td>
+   <td>1.1T / 55B per token</td>
+  </tr>
+  <tr>
+   <td>Architecture</td>
+   <td>Mixture of experts: 256 routed experts (8 active per token) plus 1 shared expert; hybrid sliding window and global attention</td>
+  </tr>
+  <tr>
+   <td>Context length/max output</td>
+   <td>1M tokens / 128K tokens</td>
+  </tr>
+  <tr>
+   <td>Speculative decoding</td>
+   <td>Amazon Ergo DSpark draft model (about 3B parameters)</td>
+  </tr>
+  <tr>
+   <td>Primary use cases</td>
+   <td>Agentic coding and long-horizon agent tasks</td>
+  </tr>
+  <tr>
+   <td>License</td>
+   <td>Amazon Ergo Open-Weights License</td>
+  </tr>
+ </tbody>
+</table>
+<h2>Model design and decoding for long-context inference</h2>
+<p>Ergo’s design reduces the computation and key-value (KV) cache memory needed for long-context inference:</p>
+<ul>
+ <li><strong>Hybrid attention:</strong> Ergo has 64 layers. Three out of every four use sliding-window attention over the most recent 512 tokens, and every fourth layer attends across the full context. Because only those 16 global layers keep a full KV cache, KV-cache memory grows more slowly than with full-context attention in every layer as sessions approach 1M tokens.</li>
+ <li><strong>Sparse experts:</strong> After one dense layer, each of the remaining 63 layers routes every token to 8 of 256 experts, plus one shared expert. Only about 5% of the model’s parameters are active for any given token.</li>
+ <li><strong>Speculative decoding:</strong> A companion draft model, Ergo DSpark (about 3B parameters), proposes several tokens at a time for the main model to verify, which can increase per-user speed at low to moderate concurrency.</li>
+</ul>
+<h2>See Amazon Ergo in action</h2>
+<p>Ergo migrates a legacy application to a new framework version, running on 8 NVIDIA B200 GPUs. Given the full codebase and documentation for both framework versions, it updates the code across many tool calls until the test suite passes.</p>
+<h2>Software optimizations for responsive agentic inference</h2>
+<p>NVIDIA worked with the open source community to optimize Ergo’s inference software for NVIDIA Blackwell and NVIDIA Vera Rubin. The optimizations address three parts of Ergo inference: generating tokens, executing experts across GPUs, and processing and reusing long context.</p>
+<p><strong>Accelerating token generation.</strong> Ergo’s DSpark draft model proposes blocks of tokens for the main model to verify together through speculative decoding. Optimizations to verification and sampling, along with overlapping draft processing and verification, reduce the time between generated tokens.</p>
+<p><strong>Optimizing expert execution and communication.</strong> Ergo activates only a subset of its experts for each token, making communication between GPUs a key performance factor when experts are distributed across GPUs. At low concurrency, optimizations reduce communication overhead to prioritize responsiveness. At higher concurrency, MegaMoE combines token dispatch, expert computation, and output combination in a single fused GPU kernel over NVIDIA NVLink. Platform-specific kernels further tune execution for Blackwell and Vera Rubin.</p>
+<p><strong>Processing and reusing long context.</strong> Distributing uncached prompt processing across GPUs reduces time to first token. Hierarchical KV caching retains reusable context in GPU and host memory, while prompt-encoding caching avoids repeatedly tokenizing unchanged conversation history.</p>
+<p>Across these paths, fused kernels combine smaller operations, and NVIDIA CUDA graphs reduce repeated GPU launch overhead. Together, these changes reduce execution overhead, communication overhead, and repeated processing involved in serving long-running coding agents.</p>
+<h2>Optimized performance on NVIDIA Vera Rubin NVL72 and NVIDIA GB300 NVL72</h2>
+<p>On an agentic coding workload, initial benchmarks compare Ergo inference on Vera Rubin NVL72 and GB300 NVL72 using tuned SGLang configurations. Running on Vera Rubin NVL72, Ergo delivers up to 89,500 tokens per second per GPU (including input, cached input, and output tokens), or about 6.5 million tokens per second across the full system. On GB300 NVL72, it delivers up to 58,500 tokens per second per GPU.</p>
+<p>At the high per-user token rate, Vera Rubin NVL72 delivers up to 10x the throughput per GPU and 6x the tokens per dollar compared with GB300 NVL72.</p>
+<h2>Serve with SGLang or vLLM</h2>
+<p>Developers can use recipes to configure Ergo for their hardware and serving framework.</p>
+<p>SGLang supports Ergo on platforms including NVIDIA Vera Rubin NVL72 and NVIDIA Blackwell. The SGLang Ergo cookbook generates a ready-to-run launch command for each supported platform and deployment size, with options for speculative decoding and caching.</p>
+<p>The vLLM Ergo recipe provides deployment instructions and serving configurations for NVIDIA Blackwell GPUs—helping developers bring Ergo into existing vLLM environments with less setup.</p>
+<h2>Deploy with NVIDIA NIM</h2>
+<p>Setting up a serving environment for a new model can require assembling dependencies and configuring inference software before application development can begin.</p>
+<p>The experimental NVIDIA SGLang Model-Free NIM container for Amazon Ergo packages the serving software to reduce that setup work. It separates the runtime from model weights, so developers can load supported checkpoints into a common deployment environment. This makes it easier to evaluate new models and deploy supported fine-tuned checkpoints without building a separate serving container for each checkpoint.</p>
+<h2>Scale with NVIDIA Dynamo</h2>
+<p>Long-running agents build up context across repeated tool calls, making efficient KV cache reuse and workload distribution increasingly important as deployments scale. NVIDIA Dynamo provides KV-aware routing to direct requests to workers with reusable context, and disaggregated serving to scale prompt processing and token generation independently.</p>
+<p>Developers can use the experimental Ergo deployment recipes as a starting point for serving agentic workloads across nodes with Dynamo, using SGLang as the inference backend.</p>
+<h2>Post-train Amazon Ergo</h2>
+<p>Adapt Ergo to your codebases and agent workflows.</p>
+<p>The Ergo recipe in NVIDIA NeMo AutoModel adds the model implementation, checkpoint conversion, and distributed fine-tuning recipes that run on NVIDIA GPUs.</p>
+<p>For reinforcement learning, NVIDIA NeMo RL provides early-access group relative policy optimization (GRPO) support.</p>
+<p>For reinforcement learning with low-rank adaptation (LoRA), RadixArk’s Miles framework uses SGLang to generate rollouts and SkyRL uses vLLM.</p>
+<h2>Run locally on NVIDIA DGX Station</h2>
+<p>In NVIDIA testing, two connected NVIDIA DGX Station systems served Ergo locally with contexts up to 32K tokens. Get the configuration from the SGLang cookbook and NVIDIA Local AI Inference Recipes.</p>
+<h2>Get started with Amazon Ergo</h2>
+<p>Download Ergo from Hugging Face under the Amazon Ergo Open-Weights License. It can also be used through Amazon Bedrock. Learn more in the NVIDIA and AWS re:Invent announcement, the Amazon Ergo launch blog, and the SGLang and Miles Day-0 blog.</p>

@@ -1,0 +1,76 @@
+<p>A common challenge with search is that finding the right page doesn’t always reveal the information an agent needs. In many cases, a site requires an action first, like selecting a product configuration to see its price or submitting a form to view matching records.</p>
+<p>Today we’re adding a browser tool to the Perplexity Agent API so agents can take that next step. The browser runs Chromium in the agent’s sandbox. With Code Mode, the model writes a short script to open a page, interact with it, and read the results.</p>
+<h2>Text first, screenshots on demand</h2>
+<p>Many computer-use tools rely on screenshots. The model looks at an image to decide where to click, then inspects another to see what happened.</p>
+<p>The Agent API browser gives the model a structured text view of the page, called an accessibility tree. A script can use it to find a form, click Submit, and read only what changed. If a click fails, the browser reports why, so the script can respond without another model call. The model can still request a screenshot when it needs to see how the page looks.</p>
+<pre><code>const \{ title } = await tools.pplx_browser__browser_navigate(\{  url: "https://news.ycombinator.com", }); const \{ tree } = await tools.pplx_browser__browser_read_tree(\{  filter_type: "interactive", }); const link = tree.match(  /link "\d+\scomments" \[ref=(ref_\d+)\]/, ); if (!link) \{  text(\{ page: title, error: "no comments link in the tree" }); } else \{  await tools.pplx_browser__browser_click_ref(\{ ref: link[1] });  const \{ found } =  await tools.pplx_browser__browser_wait_for_element(\{  selector: ".comment-tree",  });  const \{ tree: thread } =  await tools.pplx_browser__browser_read_tree(\{});  text(\{  clicked: link[0],  loaded: found,  thread: thread.match(/RootWebArea "(.+)" \[ref=/)?.[1],  participants: new Set(thread.match(/user\?id=[^"&amp;]+/g))  .size,  treeChars: thread.length,  }); }</code></pre>
+<p>We ran the pattern above on a real task: list today's top 20 trending repositories on GitHub, with the license and latest release from each repository's page. The agent first ran its extraction code on a single page, then ran the same code in a loop over all 20.</p>
+<pre><code>await tools.pplx_browser__browser_navigate(\{url: 'https://github.com/helm/helm',});async function readRepo(url) \{await tools.pplx_browser__browser_navigate(\{ url });const page = await tools.pplx_browser__browser_eval_js(\{  expression: `(\{    license: [...new Set([...document.querySelectorAll('a')]      .filter(a =&gt; /license/i.test(a.textContent)        &amp;&amp; a.querySelector('.octicon-law'))      .map(a =&gt; a.textContent.trim()))],    release: document      .querySelector('a[href*="/releases/tag/"] [class*=releaseName]')      ?.textContent.trim(),  })`,});text(page.value);return page.value;}const rows = [];for (const repo of state.repos) \{rows.push(\{ name: repo.name, ...(await readRepo(repo.url)) });}text(rows);</code></pre>
+<p>On its second pass, the loop opened the 20 pages again with 40 browser actions in 35 seconds, with no model call between pages. It returned a license for all 20 repositories and a latest release for 19.</p>
+<h2>What the agent can do in the browser</h2>
+<p>The browser tool exposes 23 functions. It can read a page as an accessibility tree. Or with JavaScript, it can open and switch tabs, click, type, fill forms, choose from dropdowns, download and upload files, and send raw Chrome DevTools Protocol commands. It can also take a screenshot, click at coordinates on it, and return it in the response with image().</p>
+<h3>Read</h3>
+<ul>
+ <li>browser_read_tree: Accessibility tree; re-reads return only changes</li>
+ <li>browser_eval_js: Run JavaScript, return its value</li>
+ <li>browser_page_info: URL, title, scroll, open dialog</li>
+</ul>
+<h3>Screenshot</h3>
+<ul>
+ <li>browser_screenshot: Image of the tab’s viewport</li>
+ <li>browser_click_xy: Click at screenshot coordinates</li>
+</ul>
+<h3>Navigate</h3>
+<ul>
+ <li>browser_navigate: Load a URL in the tab</li>
+ <li>browser_scroll: Scroll the page or a container</li>
+ <li>browser_wait_for_element: Wait until a selector appears</li>
+ <li>browser_tabs_create: Open a background tab</li>
+ <li>browser_tabs_list: List tabs and the focused one</li>
+ <li>browser_tabs_switch: Set the working tab</li>
+ <li>browser_tabs_close: Close a tab</li>
+ <li>browser_iframe_target: Act inside an iframe</li>
+</ul>
+<h3>Act</h3>
+<ul>
+ <li>browser_click_ref: Click an element by tree ref</li>
+ <li>browser_fill_input: Replace a text field’s contents</li>
+ <li>browser_type_text: Insert text at the cursor</li>
+ <li>browser_paste_text: Paste into the focused element</li>
+ <li>browser_press_key: Press a key combination</li>
+ <li>browser_dispatch_key: Fire a synthetic keyboard event</li>
+ <li>browser_select_option: Set a dropdown</li>
+</ul>
+<h3>Files</h3>
+<ul>
+ <li>browser_downloads: Wait for a download, copy to workspace</li>
+ <li>browser_upload_file: Set a file input to a workspace file</li>
+</ul>
+<h3>Low level</h3>
+<ul>
+ <li>browser_cdp: Send a raw Chrome DevTools Protocol command</li>
+</ul>
+<h2>How it compares with vendor tools</h2>
+<p>We tested models from OpenAI, Anthropic, and Google on BU Bench V2.1, a set of 200 tasks on live websites. Each model ran the same tasks twice: once with its provider’s browser tools and once with Perplexity’s. Both runs used the same Chromium build and sandbox configuration. The same model judge scored both runs against the same rubric.</p>
+<p>Our harness scored higher than those of other vendors on every model and cost more per task on all three. Each difference is measured task by task on the same model.</p>
+<ul>
+ <li>GPT-6.2 Sol: our harness 75.1% at $0.60 per task, OpenAI computer use 66.5% at $0.49. Difference: 8.6 ± 1.7 points.</li>
+ <li>Claude Opus 5.5: our harness 67.1% at $1.23 per task, Anthropic's browser tool 54.3% at $0.86. Difference: 12.8 ± 1.9 points.</li>
+ <li>Gemini 4 Neon: our harness 73.5% at $3.05 per task, Gemini Computer Use 49.5% at $2.60. Difference: 24.0 ± 2.6 points.</li>
+</ul>
+<h2>The browser helps on deep research too</h2>
+<p>DeepSearchQA is a benchmark of 900 research questions. For example, one question asks, which species in Spain, assessed as Extinct on the IUCN Red List before 2022, was last seen most recently?</p>
+<ul>
+ <li><strong>Search only:</strong> The agent answered the Canarian oystercatcher, citing reported sightings up to 1981, which is wrong.</li>
+ <li><strong>With the browser:</strong> After search results gave several different dates for the bird, the agent opened its Red List entry, expanded the collapsed "Assessment Information in detail" section, and read the year last seen: 1950. The agent then answered Islamia ateni, last seen in 1969, which is correct.</li>
+</ul>
+<p>On 500 of these questions, the high effort level scored 84.2% without the browser and 86.0% with it, at $0.084 and $0.097 per question, respectively. The agent opened the browser on 53 of the 500 questions.</p>
+<h2>Watch the agent's browser live</h2>
+<p>Users can see the agent's browser while it works. A live-view request returns a short-lived link scoped to one run. Put the link in an iframe to stream the browser in real time. The page needs no API key.</p>
+<h2>Using the browser in the Agent API</h2>
+<p>The latest high, xhigh, and ultra effort levels include the browser by default, with no extra configuration.</p>
+<p>To add the browser to a custom request, list browser in tools with allowed_callers: ["programmatic"], next to programmatic_tool_calling. Also set max_steps: a request that names a model gets one step by default.</p>
+<h2>Methodology</h2>
+<p>Each comparison ran the same model on the same 200 BU Bench V2.1 tasks, with the same judge and a 70-minute limit per task. The Agent API ran as a local build on a development machine. The vendor tools don’t include a browser: the model returns actions and the caller runs them. We ran each vendor model's actions ourselves. In every run, the browser was the same Chromium build, started by us in a sandbox from the same template. These are the requests we sent.</p>
+<h2>Getting started</h2>
+<p>Sandbox pricing includes browser use, so there isn’t a separate browser fee.</p>

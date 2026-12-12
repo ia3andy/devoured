@@ -1,0 +1,112 @@
+<p>Most of us never question the first line of a Dockerfile. <code>FROM python:3.13</code> or <code>FROM eclipse-temurin:25</code> feels like part of the application. But that line quietly decides who owns the runtime, how fast it gets patched, and how many images you rebuild when a CVE lands in an interpreter.</p>
+<p>Kubernetes now offers more than one answer to that question. This post compares three patterns for delivering language runtimes, with working examples, so you can pick the one that fits how your teams are organized.</p>
+<h2>Why separate the runtime at all?</h2>
+<p>In a conventional image, the application and its runtime share one immutable artifact. That is simple and portable. It also means that the runtime’s patch cadence is tied to every application’s build pipeline.</p>
+<p>Platform teams often want three things that this coupling makes harder:</p>
+<ul>
+ <li><strong>Patch the runtime once</strong>, without waiting for every service to rebuild.</li>
+ <li><strong>Approve which runtimes are allowed</strong>, by digest, from a central catalog.</li>
+ <li><strong>Know which workloads run which runtime version</strong>, at any moment.</li>
+</ul>
+<p>None of these require abandoning containers. They require deciding where the runtime boundary sits.</p>
+<h2>Pattern 1: The runtime inside the application image</h2>
+<p>This is the default, and for many teams it is the right one. The image is self-contained, it runs anywhere with a CRI runtime, and rollbacks are just a previous digest.</p>
+<p>Runtime governance happens around the image: base image policies, admission checks on allowed registries, and automated rebuilds when a base image changes. Choose it when your build automation already rebuilds quickly and you value portability over central control.</p>
+<h2>Pattern 2: Runtime and application as separate images, using image volumes</h2>
+<p>Image volumes let a Pod mount an OCI image as a read-only volume. They reached stable in Kubernetes 1.36. One way to use them is to run an approved runtime image as the container and mount the application image at <code>/app</code>:</p>
+<pre><code>apiVersion: v1
+kind: Pod
+metadata:
+  name: api
+spec:
+  containers:
+    - name: api
+      image: registry.example.com/runtimes/python@sha256:&lt;runtime-digest&gt;
+      command: ["/usr/local/bin/python3", "/app/src/main.py"]
+      volumeMounts:
+        - name: app
+          mountPath: /app
+          readOnly: true
+  volumes:
+    - name: app
+      image:
+        reference: registry.example.com/apps/api@sha256:&lt;app-digest&gt;
+        pullPolicy: IfNotPresent</code></pre>
+<p>The runtime and the application now have independent digests and can be updated independently, using only upstream Kubernetes. The trade-off is that governance lives in your platform tooling: something has to own the runtime catalog, keep both references coherent in workload templates, and preserve rollout history when the runtime changes. Your container runtime must also support image volumes.</p>
+<p>Choose it when you want separate delivery with no extra node components, and your delivery tooling can manage both references.</p>
+<h2>Pattern 3: Node-resident runtimes through a containerd shim</h2>
+<p>The third pattern moves the runtime onto the node and lets a containerd runtime v2 shim compose it with the application at container creation. Pods opt in through a RuntimeClass. The WebAssembly community proved this model works: runwasi and SpinKube use shims so a Pod’s image can be a Wasm module rather than a full Linux filesystem.</p>
+<p>Brewlet, a new MIT-licensed open-source project, applies the same idea to Java, Python, Node.js, .NET, PHP, and other runtimes across ecosystems, including WebAssembly, provided a compatible runtime and shim setup is in place.</p>
+<p>The platform approves runtimes on a node pool, while application images contain only files under <code>/app</code> plus a launch descriptor. Workloads reference the approved runtime ID and <code>RuntimeClass</code> in a standard Deployment:</p>
+<pre><code>apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+spec:
+  template:
+    metadata:
+      annotations:
+        runtime-image.brewlet.sh/api: python-3.13
+    spec:
+      runtimeClassName: brewlet
+      containers:
+        - name: api
+          image: registry.example.com/apps/api@sha256:&lt;app-digest&gt;</code></pre>
+<p>When the platform team points <code>python-3.13</code> at a new digest, nodes install a new runtime generation. Running containers keep a lease on their starting generation until their workload rolls, while newly created containers pick up the update.</p>
+<p>The trade-off splits between platform operations and application constraints. On the platform side, a privileged provisioner configures containerd on selected nodes, and you trust an additional shim in the container start path. On the application side, workloads run non-root without extra capabilities, and runtime images containing setuid or setgid binaries are rejected.</p>
+<p>Choose it when integrated approval, provisioning, generation tracking and start-time enforcement are worth operating a node-level integration.</p>
+<h2>Comparing the three patterns</h2>
+<table>
+ <thead>
+  <tr>
+   <th>Question</th>
+   <th>Runtime in image</th>
+   <th>Image volumes</th>
+   <th>Node-resident runtime (shim)</th>
+  </tr>
+ </thead>
+ <tbody>
+  <tr>
+   <td>Update runtime without rebuilding the app</td>
+   <td>Rebuild needed</td>
+   <td>Yes, change runtime reference</td>
+   <td>Yes, rotate runtime generation</td>
+  </tr>
+  <tr>
+   <td>Extra node components</td>
+   <td>None</td>
+   <td>CRI support for image volumes</td>
+   <td>Shim and privileged provisioner</td>
+  </tr>
+  <tr>
+   <td>Where runtime approval lives</td>
+   <td>Build and admission policy</td>
+   <td>Platform catalog and delivery tooling</td>
+   <td>Built-in runtime inventory</td>
+  </tr>
+  <tr>
+   <td>Rollout history of runtime changes</td>
+   <td>Native, via image digest</td>
+   <td>Native when digests are in templates</td>
+   <td>Generation tracking, opt-in restarts</td>
+  </tr>
+  <tr>
+   <td>Portability across clusters</td>
+   <td>Highest</td>
+   <td>Any cluster with image volume support</td>
+   <td>Clusters you can provision</td>
+  </tr>
+ </tbody>
+</table>
+<h2>Questions to ask before you choose</h2>
+<ol>
+ <li><strong>Who owns the runtime today, and who should?</strong> If application teams own it and the organization is happy with the speed of security patching, Pattern 1 is fine.</li>
+ <li><strong>How fast do runtime patches reach production?</strong> If the answer depends on dozens of pipelines, Patterns 2 or 3 are worth a look.</li>
+ <li><strong>Can you run node-level components?</strong> Pattern 3 needs control over node configuration. Managed environments that restrict privileged workloads may rule it out.</li>
+ <li><strong>Do you need to prove which runtime each Pod used?</strong> Measure how each pattern reports this in your observability stack.</li>
+ <li><strong>Have you tested native dependencies?</strong> Separating the runtime does not make native libraries portable across ABIs, libc versions or CPU architectures.</li>
+</ol>
+<h2>Try it yourself</h2>
+<p>Each pattern can be evaluated locally. Image volumes work on a recent kind cluster with a CRI runtime that supports them. Brewlet has a local Kubernetes tutorial that runs on a disposable kind cluster and walks through a runtime rotation. Its documentation also includes a side-by-side comparison with image volumes that is worth reading whichever path you pick.</p>
+<h2>Closing thoughts</h2>
+<p>Containers taught us to ship everything an application needs in one artifact. That is still a great default. But the line between “application” and “platform” has always moved, from the OS to the container runtime to Kubernetes itself. Language runtimes and golden images may be the next thing to cross it, and the cloud native ecosystem now has several open ways to try.</p>
