@@ -1,0 +1,173 @@
+<blockquote>
+ “Within C++, there is a much smaller and cleaner language struggling to get out.”
+</blockquote>
+<p>Bjarne Stroustrup, The Design and Evolution of C++</p>
+<h2>Make your C and C++ verifiably memory safe.</h2>
+<p>Safe C and Safe C++ accept a subset of ISO C and C++ that can be checked. Footguns like <code>new</code>/<code>delete</code>, pointer math, and dangling references are rejected. The compiler rejects unsafe code and guides you to a correct, safe replacement.</p>
+<h3>Adopt it with no risk</h3>
+<p>The analysis can run statically, without replacing your existing toolchain. Run it locally or in CI to get a list of errors, and work through them at your own pace.</p>
+<p>It can also run as your compiler. Then it adds run-time bounds checks where indexing can't be proven safe statically, which adds 0% to 9% run time overhead for most of our ports, depending on how much indexing your code does. Hot loops can opt out with <code>__unsafe</code>.</p>
+<h3>Incremental adoption</h3>
+<p>You can gradually adopt Safe C/C++. Adopt one file at a time, or opt code out with the <code>__unsafe</code> annotation.</p>
+<pre><code>__unsafe \{
+  // legacy code, still yours to review
+}</code></pre>
+<h3>Works on C code too</h3>
+<p>To analyze C code, the Safe C project uses recent improvements in bounds checking and lifetime annotations, and adds new compiler-specific macros to express ownership. For example:</p>
+<pre><code>char *_Owned buf = malloc(n);</code></pre>
+<h3>A subset, not a new language</h3>
+<p>Most fixes are small rewrites into plain ISO C or C++. For example, across our ports, the two most common errors were taking the address of an object and creating a temporary of a class that holds a borrow. Both have straightforward, safe replacements.</p>
+<h3>Pointer and length</h3>
+<pre><code>int sum(const int *a, int n) \{  int s = 0;  for (int i = 0; i &lt; n; i++) s += a[i];  return s;}</code></pre>
+<p>error: indexing a C array or raw pointer is not allowed in Safe C++; use std::array, std::vector or std::span, whose operator[] is checked</p>
+<pre><code>#include &lt;span&gt;
+int sum(std::span&lt;const int&gt; a) \{  int s = 0;  for (size_t i = 0; i &lt; a.size(); i++) s += a[i];  return s;}</code></pre>
+<p><code>std::span</code> keeps the pointer and its length together, and its <code>operator[]</code> is bounds checked. Callers can pass a vector or a <code>std::array</code> as is.</p>
+<h3>Walking a string with a pointer</h3>
+<pre><code>int count_spaces(const char *s) \{  int n = 0;  for (const char *p = s; *p; ++p)    if (*p == ' ') n++;  return n;}</code></pre>
+<p>error: pointer arithmetic is not allowed in Safe C++; use std::span, a container or an index</p>
+<pre><code>#include &lt;string_view&gt;
+int count_spaces(std::string_view s) \{  int n = 0;  for (char c : s)    if (c == ' ') n++;  return n;}</code></pre>
+<p>Take a <code>std::string_view</code> and loop over its characters. The loop stops at the end of the string, with no pointer math. Callers can still pass a <code>const char *</code>.</p>
+<h3>Reference kept across push_back</h3>
+<pre><code>#include &lt;vector&gt;
+int first_then_add(std::vector&lt;int&gt; &amp;v) \{  int &amp;first = v[0];  v.push_back(1);  return first;}</code></pre>
+<p>error: 'first' points into 'v', which a later call may move or free before 'first' is used</p>
+<pre><code>#include &lt;vector&gt;
+int first_then_add(std::vector&lt;int&gt; &amp;v) \{  size_t first = 0;  v.push_back(1);  return v[first];}</code></pre>
+<p>Keep the index, not the reference. <code>push_back</code> may move the elements to new memory, which leaves <code>first</code> dangling; <code>v[first]</code> reads the element where it is now.</p>
+<h3>Iterator kept across erase</h3>
+<pre><code>#include &lt;vector&gt;
+void drop_negatives(std::vector&lt;int&gt; &amp;v) \{  for (auto it = v.begin(); it != v.end(); ++it)    if (*it &lt; 0) v.erase(it);}</code></pre>
+<p>error: 'it' points into 'v', which a later call may move or free before 'it' is used</p>
+<pre><code>#include &lt;vector&gt;
+void drop_negatives(std::vector&lt;int&gt; &amp;v) \{  std::erase_if(v, [](int x) \{ return x &lt; 0; });}</code></pre>
+<p><code>erase</code> frees the element <code>it</code> points to, so the next <code>++it</code> is a use after free. <code>std::erase_if</code> removes every match in one call and leaves no iterator behind.</p>
+<h3>new and delete</h3>
+<pre><code>struct Node \{ int value = 0; };
+int make_and_read() \{  Node *n = new Node\{42};  int r = n-&gt;value;  delete n;  return r;}</code></pre>
+<p>error: 'new' is not allowed in Safe C++; use std::make_unique, std::make_shared or a container</p>
+<pre><code>#include &lt;memory&gt;
+struct Node \{ int value = 0; };
+int make_and_read() \{  auto n = std::make_unique&lt;Node&gt;(42);  int r = n-&gt;value;  return r;}</code></pre>
+<p><code>std::make_unique</code> returns an owner that deletes the node when it goes out of scope, so there is no <code>delete</code> to forget or run twice.</p>
+<h3>View of a local string</h3>
+<pre><code>#include &lt;string&gt;
+#include &lt;string_view&gt;
+std::string_view user_name(int id) \{  std::string s = "user" + std::to_string(id);  return s;}</code></pre>
+<p>error: stack memory associated with local variable 's' is returned</p>
+<pre><code>#include &lt;string&gt;
+#include &lt;string_view&gt;
+std::string user_name(int id) \{  std::string s = "user" + std::to_string(id);  return s;}</code></pre>
+<p>Return the <code>std::string</code> itself. The view pointed into <code>s</code>, which is destroyed when the function returns; the string is moved out to the caller instead.</p>
+<h3>C array and a manual size</h3>
+<pre><code>int last() \{  int a[4] = \{1, 2, 3, 4};  int n = sizeof(a) / sizeof(a[0]);  return a[n - 1];}</code></pre>
+<p>error: indexing a C array or raw pointer is not allowed in Safe C++; use std::array, std::vector or std::span, whose operator[] is checked</p>
+<pre><code>#include &lt;array&gt;
+int last() \{  std::array&lt;int, 4&gt; a = \{1, 2, 3, 4};  int n = a.size();  return a[n - 1];}</code></pre>
+<p><code>std::array</code> has a size and a checked <code>operator[]</code>, so <code>a.size()</code> replaces the <code>sizeof</code> math and a bad index stops the program instead of reading past the end.</p>
+<h3>Mutable global</h3>
+<pre><code>int hits = 0;
+void record_hit() \{  hits++;}</code></pre>
+<p>error: a mutable global or static variable is not allowed in Safe C++; pass it as a parameter, make it const, or for a number, bool or enum shared across threads use std::atomic&lt;T&gt;</p>
+<pre><code>#include &lt;atomic&gt;
+std::atomic&lt;int&gt; hits = 0;
+void record_hit() \{  hits++;}</code></pre>
+<p>Two threads could run <code>hits++</code> at the same time. With <code>std::atomic&lt;int&gt;</code> each increment is one indivisible step. For state that is not a counter, pass it as a parameter.</p>
+<h3>Comparator with writable references</h3>
+<pre><code>#include &lt;algorithm&gt;
+#include &lt;string&gt;
+#include &lt;vector&gt;
+bool shorter(std::string &amp;a, std::string &amp;b) \{  return a.size() &lt; b.size();}
+void sort_words(std::vector&lt;std::string&gt; &amp;w) \{  std::sort(w.begin(), w.end(), shorter);}</code></pre>
+<p>error: a function taking writable references handed to a library function is not allowed in Safe C++; the library may pass the same object twice; take views as views of const (std::span&lt;const T&gt;) and other parameters by value or const reference</p>
+<pre><code>#include &lt;algorithm&gt;
+#include &lt;string&gt;
+#include &lt;vector&gt;
+bool shorter(const std::string &amp;a, const std::string &amp;b) \{  return a.size() &lt; b.size();}
+void sort_words(std::vector&lt;std::string&gt; &amp;w) \{  std::sort(w.begin(), w.end(), shorter);}</code></pre>
+<p><code>std::sort</code> may pass the same element as both arguments, so two writable references could point at one object. With <code>const</code> references the comparator only reads.</p>
+<h3>Use after std::move</h3>
+<pre><code>#include &lt;memory&gt;
+int read_moved() \{  auto p = std::make_unique&lt;int&gt;(7);  auto q = std::move(p);  return *p;}</code></pre>
+<p>error: 'p' is used after it was moved from; assign it a new value first</p>
+<pre><code>#include &lt;memory&gt;
+int read_moved() \{  auto p = std::make_unique&lt;int&gt;(7);  auto q = std::move(p);  return *q;}</code></pre>
+<p>After <code>std::move(p)</code>, <code>p</code> is null and the int belongs to <code>q</code>. Read it through <code>q</code>, the pointer that owns it now.</p>
+<h3>Pointer and length</h3>
+<pre><code>int sum(int n, const int *a) \{  int s = 0;  for (int i = 0; i &lt; n; i++) s += a[i];  return s;}</code></pre>
+<p>error: array subscript on single pointer 'a' must use a constant index of 0 to be in bounds</p>
+<pre><code>int sum(int n, const int *__counted_by(n) a) \{  int s = 0;  for (int i = 0; i &lt; n; i++) s += a[i];  return s;}</code></pre>
+<p><code>__counted_by(n)</code> ties the pointer to its length. Every <code>a[i]</code> is then in bounds or checked against <code>n</code>, and a caller has to pass a buffer with at least <code>n</code> elements.</p>
+<h3>malloc never freed</h3>
+<pre><code>#include &lt;stdlib.h&gt;
+int square(int n) \{  int *sq = malloc(sizeof(int));  if (!sq) return 0;  *sq = n * n;  return *sq;}</code></pre>
+<p>error: 'sq' still owns memory when the function returns; free it first, or give it away ('sq' is an owner because its initializer returns one)</p>
+<pre><code>#include &lt;stdlib.h&gt;
+int square(int n) \{  int *_Owned _Nullable sq = malloc(sizeof(int));  if (!sq) return 0;  *sq = n * n;  int r = *sq;  free(sq);  return r;}</code></pre>
+<p>Free the block before returning. <code>_Owned</code> marks <code>sq</code> as the one owner of the block, so a missing <code>free</code> or a second <code>free</code> is a compile error.</p>
+<h3>Use after free</h3>
+<pre><code>#include &lt;stdlib.h&gt;
+int square(int n) \{  int *_Owned _Nullable sq = malloc(sizeof(int));  if (!sq) return 0;  *sq = n * n;  free(sq);  return *sq;}</code></pre>
+<p>error: 'sq' is read after it was freed on line 6</p>
+<pre><code>#include &lt;stdlib.h&gt;
+int square(int n) \{  int *_Owned _Nullable sq = malloc(sizeof(int));  if (!sq) return 0;  *sq = n * n;  int r = *sq;  free(sq);  return r;}</code></pre>
+<p>Read the value before the <code>free</code>. After <code>free(sq)</code> the pointer is dead, and any use of it is an error.</p>
+<h3>Null pointer used without a check</h3>
+<pre><code>int first(const int *_Nullable p) \{  return *p;}</code></pre>
+<p>error: dereference of nullable pointer 'const int *__single _Nullable'</p>
+<pre><code>int first(const int *_Nullable p) \{  if (!p) return 0;  return *p;}</code></pre>
+<p>Test the pointer before using it. A <code>_Nullable</code> pointer can be dereferenced only on a path where it is known not to be null.</p>
+<h3>Index past the end</h3>
+<pre><code>int last(void) \{  int a[4] = \{1, 2, 3, 4};  return a[4];}</code></pre>
+<p>error: array index 4 is past the end of the array (that has type 'int[4]')</p>
+<pre><code>int last(void) \{  int a[4] = \{1, 2, 3, 4};  return a[3];}</code></pre>
+<p>Use an index inside the array. A constant index is checked at compile time; any other index gets a bounds check at run time.</p>
+<h3>Pointer to a local</h3>
+<pre><code>int *counter(void) \{  int n = 0;  return &amp;n;}</code></pre>
+<p>error: this returns a pointer to 'n', which ends with the function</p>
+<pre><code>#include &lt;stdlib.h&gt;
+int *_Owned _Nullable counter(void) \{  int *_Owned _Nullable n = calloc(1, sizeof(int));  return n;}</code></pre>
+<p><code>n</code> ends when the function returns, so its address would point at dead stack memory. Return a heap block instead; the caller owns it and frees it.</p>
+<h3>strcpy into a fixed buffer</h3>
+<pre><code>#include &lt;stdio.h&gt;
+#include &lt;string.h&gt;
+void greet(const char *name) \{  char buf[16];  strcpy(buf, name);  puts(buf);}</code></pre>
+<p>error: 'strcpy' is unavailable: unavailable with -fbounds-safety. Use strlcpy instead.</p>
+<pre><code>#include &lt;stdio.h&gt;
+#include &lt;string.h&gt;
+void greet(const char *name) \{  char buf[16];  strlcpy(buf, name, sizeof buf);  puts(buf);}</code></pre>
+<p><code>strcpy</code> copies all of <code>name</code>, however long it is. <code>strlcpy</code> stops at <code>sizeof buf</code>, so a long name is cut short instead of writing past the end of <code>buf</code>.</p>
+<h3>Struct holding a borrowed pointer</h3>
+<pre><code>struct reader \{  const char *data;  int pos;};</code></pre>
+<p>error: 'data' stores a borrow, which nothing can end when its owner does; if it frees what it points to declare it '_Owned', if it is a literal or a global '_Static', otherwise pass the pointer as a parameter or keep an index; a back pointer may be '_Unchecked'</p>
+<pre><code>struct _View reader \{  const char *data;  int pos;};</code></pre>
+<p>Mark the struct <code>_View</code>. A view holds borrowed pointers, lives only in locals and parameters, and has to end before what it points to is freed or changed.</p>
+<h3>Read before it is set</h3>
+<pre><code>int pick(int c) \{  int x;  if (c) x = 1;  return x;}</code></pre>
+<p>error: variable 'x' is used uninitialized whenever 'if' condition is false</p>
+<pre><code>int pick(int c) \{  int x = 0;  if (c) x = 1;  return x;}</code></pre>
+<p>Give <code>x</code> a value on every path. With <code>int x = 0;</code> the path where <code>c</code> is 0 returns 0 instead of whatever was on the stack.</p>
+<h3>Mutable global</h3>
+<pre><code>int hits;
+void record_hit(void) \{  hits++;}</code></pre>
+<p>error: 'hits' can be changed by any thread, so two threads could race on it; declare it '_Thread_local' (one per thread, the same as now in a program with one thread), '_Atomic', '_Guarded_by(lock)', 'const' if it never changes, or mark it '__unsafe' if one thread sets it before the others start</p>
+<pre><code>int _Thread_local hits;
+void record_hit(void) \{  hits++;}</code></pre>
+<p><code>_Thread_local</code> gives each thread its own <code>hits</code>, so two threads cannot race on it. Use <code>_Atomic int</code> instead if all threads share one count.</p>
+<h3>Evidence and proof</h3>
+<p>The core logic is proven sound in Lean. The implementation is tested against fuzzing, NIST's Juliet suite, real-world rewrites, historical CVEs and user issue reports.</p>
+<ul>
+ <li>21/21 real CVEs blocked</li>
+ <li>8,330 NIST Juliet cases, none missed</li>
+ <li>46/46 rules proved in Lean</li>
+ <li>23 libraries ported</li>
+</ul>
+<h2>User feedback</h2>
+<p>"safecc uncovered 3 bugs after few hours annotating my code." - Zabrane, on their C code</p>
+<p>"I think this is very very promising and I found some problems in our code!" - Martin Webrant, running safec++ on his team's codebase</p>
+<p>"Super cool" - Filip Pizło, creator of Fil-C</p>
+<h2>Try it on your code</h2>
+<p>Try it with no change to your existing toolchain and no risk. Install it and run <code>safec++ -fsyntax-only</code> for C++ and <code>safecc -fsyntax-only</code> for C.</p>
+<h2>About</h2>
+<p>Made by Chad Smith, LLVM contributor and creator of gdbgui and pipx. I created it after over a decade of frustration and unease shipping C and C++ for avionics, and at scale at Meta. This is the experience I always felt C and C++ developers deserved, and I am thrilled to finally deliver it. It builds on years of work by the LLVM community, including Clang's lifetime analysis, <code>-fbounds-safety</code> and thread safety analysis, and on ideas from Rust and Sean Baxter's Circle. Thanks for checking this project out. Please consider filing issues to improve things or to share success stories; I'd love to hear both. If you would like to follow me, I can be found on GitHub and X.</p>

@@ -1,0 +1,258 @@
+<h2>The starting point</h2>
+<p>Disaster Recovery Plans are often designed, documented, reviewed… and sometimes forgotten until the day they are actually needed 😱.</p>
+<p>We decided to validate ours by simulating the loss of an entire Kafka platform supporting one of our most critical business processes.</p>
+<p>Our event-driven ecosystem spans approximately <strong>200 microservices, 200 Kafka Connect connectors and more than 1,000 Kafka topics</strong>. It is deeply interconnected with many other applications, either through public Kafka topics or Kafka connectors.</p>
+<p>Within the application, microservices communicate through Kafka topics, creating a complex web of dependencies. In such an architecture, a single stuck or replayed event can trigger downstream failures, block business processes and impact external applications.</p>
+<p>An Active/Passive Kafka Disaster Recovery setup had been running successfully for years. Replication worked as expected and the infrastructure was ready.<strong> But we had never tested a full-scale Disaster Recovery scenario, including its business impact.</strong></p>
+<h3>The existing architecture</h3>
+<p>Our production architecture relied on two Azure regions:</p>
+<ul>
+ <li><strong>Application layer – Active/Active:</strong> Production microservices were running simultaneously across <em>Region #1</em> and <em>Region #2</em> on Michelin Kubernetes clusters.</li>
+ <li><strong>Kafka layer – Active/Passive:</strong> Kafka data was replicated from the primary cluster in <em>Region #1</em> to a Disaster Recovery cluster in <em>Region #2</em> using Confluent Cloud Cluster Linking.</li>
+ <li><strong>DR readiness:</strong> No full-scale Disaster Recovery Plan (DRP) exercise had ever been performed to validate end-to-end business recovery.</li>
+</ul>
+<p>While this architecture protected against infrastructure failures, questions remained about state consistency and application recovery during a regional outage.</p>
+<p>The Kafka setup relied on:</p>
+<ul>
+ <li>A Cluster Link between the two clusters.</li>
+ <li>Replication of topics to the secondary cluster.</li>
+ <li>Synchronisation of consumer group offsets.</li>
+</ul>
+<p>One cluster handles production traffic while the other continuously receives replicated data and consumer offsets.</p>
+<p>In case of a regional failure, applications were expected to reconnect to the DR cluster in <em>Region #2</em>, which would become the new source of truth.</p>
+<p>However, the real challenge is preserving business consistency during failover and recovery.</p>
+<h3>Key Risks of the Active/Passive Approach</h3>
+<p>Even with replicated topics and synchronized consumer offsets, Kafka Streams recovery can introduce consistency issues:</p>
+<ul>
+ <li>Missing events (from the <em>input_topic</em> and/or <em>-repartitioned</em> topic)</li>
+ <li>Duplicate events (from the <em>input_topic</em> and/or <em>-repartitioned</em> topic)</li>
+</ul>
+<p>These issues can lead to:</p>
+<ul>
+ <li><strong>State store inconsistencies</strong>, potentially causing expected events to be missing from the <em>output_topic </em>or unexpected events to be produced.</li>
+ <li><strong>Downstream microservice divergence</strong>, as different consumers process inconsistent outputs from the <em>output_topic</em></li>
+</ul>
+<p>Yet one fundamental question remained:</p>
+<blockquote>
+ <strong>If we fail over an entire Kafka streaming platform tomorrow, can the business still trust the data after the recovery?</strong>
+</blockquote>
+<h3>TL;DR</h3>
+<ul>
+ <li>Active/Passive Kafka DR architecture tested end-to-end.</li>
+ <li>No permanent data loss observed during the exercise.</li>
+ <li>Technical platform recovery achieved in approximately five minutes.</li>
+ <li>State store reconstruction exposed unexpected resource requirements.</li>
+ <li>Duplicate processing, rather than permanent data loss, proved to be the main business challenge.</li>
+ <li>Idempotent consumers were essential to limiting the impact of replay-based recovery.</li>
+</ul>
+<h2>Designing the experiment</h2>
+<p>We wanted to simulate a realistic Disaster Recovery scenario using a production-like architecture. Rather than rebuilding everything, we reused our existing pre-production platform as the foundation for the experiment.</p>
+<h3>Reproducing the production architecture</h3>
+<p>Our isolated environment included:</p>
+<ul>
+ <li><strong>Two Kubernetes namespaces</strong>, one in <em>Region #1</em> and one in <em>Region #2</em>, running exactly the same microservices as in production.</li>
+ <li><strong>An existing Kafka Connect replication setup</strong>, already used to provide development teams with a production-like data environment.</li>
+ <li><strong>A new Kafka cluster in <em>Region #2</em></strong>, fully populated with a copy of the topics from the isolated Kafka cluster in <em>Region #1</em> through Cluster Linking.</li>
+</ul>
+<p>The existing Kafka Connect (<em>Input Replicators</em>) setup continuously replicated incoming events produced by other applications on the production Kafka cluster in <em>Region #1 </em>to our isolated Kafka cluster in <em>Region #1</em>.</p>
+<p>Importantly, the Input Replicators only copy externally produced input topics from production to the isolated <em>Region #1</em> cluster. Everything produced by our own application (output, repartition and changelog topics) is then replicated to <em>Region #2</em> by the new Cluster Linking, exactly as it would be in production.</p>
+<p>The key difference from our usual pre-production setup?</p>
+<blockquote>
+ <strong>We added a second Kafka cluster and Cluster Linking to reproduce our DR architecture.</strong>
+</blockquote>
+<h3>Preparing the Recovery and Validation Toolkit</h3>
+<p>We also prepared several tools to make the exercise measurable and repeatable:</p>
+<ul>
+ <li><strong>Cluster Linking &amp; Schema Linking:</strong> Replication of Kafka data and schemas between regions.</li>
+ <li><strong>Offset comparison utilities:</strong> Comparison of consumer offsets between the DR cluster and the isolated environment.</li>
+ <li><strong>Output Record Comparators:</strong> Validation of business data consistency and detection of differences in processing results.</li>
+ <li><strong>Grafana dashboards:</strong> Monitoring of system behaviour and recovery progress.</li>
+ <li><strong>Automated failover scripts:</strong> Orchestration of the recovery process.</li>
+ <li><strong>Failback procedures:</strong> Safe return to the initial architecture.</li>
+</ul>
+<p>We wanted to go beyond service restarts and verify that business outputs remained correct after recovery.</p>
+<h3>Simulating a Disaster: Failover to <em>Region #2</em></h3>
+<p>With the environment and validation tools ready, we simulated the failure of the Kafka cluster in <em>Region #1</em>.</p>
+<p>The recovery process involved five main steps:</p>
+<ol>
+ <li><strong>Switch the configuration of all microservices and their application-facing Kafka connectors</strong> to consume from and produce to the Kafka cluster in <em>Region #2</em>.</li>
+ <li><strong>Stop Cluster Linking </strong>between the isolated Kafka clusters in <em>Region #1</em> and <em>Region #2</em>, and <strong>stop the</strong> <strong>Kafka Connect Input Replicators</strong> that copy events from the production Kafka cluster to the isolated Kafka cluster in <em>Region #1</em>. Both isolated clusters are then "frozen" at the same point in time, which makes the <em>Region #2</em> data usable for the failover exercise and comparable with the<em> Region #1</em> reference.</li>
+ <li><strong>Roll back the in-flight Kafka transactions</strong> of the microservices and application-facing Kafka connectors: transactions that were in progress on the <em>Region #1</em> cluster are forgotten, and processing restarts from the last committed offset on the <em>Region #2</em> cluster.</li>
+ <li><strong>Restart all microservices and application-facing Kafka connectors</strong> to ensure they reconnect to the new Kafka cluster and, for microservices, rebuild their internal state.</li>
+ <li><strong>Run our validation tools </strong>to compare processing activity and business outputs, while comparing consumer offsets between the isolated <em>Region #1</em> environment and the DR environment in <em>Region #2</em>.</li>
+</ol>
+<p>This allowed us to simulate a full Kafka failover without impacting production.</p>
+<h3>Returning to the initial architecture: failback to <em>Region #1</em></h3>
+<p>Recovery is only half of the story. We also needed to validate the return to our initial architecture. A disaster recovery strategy must work in both directions.</p>
+<p>To simulate the failback, we followed a similar process:</p>
+<ol>
+ <li><strong>Switch the configuration of all microservices and Kafka connectors back</strong> to consume from and produce to the Kafka cluster in <em>Region #1</em>.</li>
+ <li><strong>Re-establish Cluster Linking</strong> in the opposite direction, from <em>Region #2</em> to <em>Region #1</em>, to replicate the data produced during the DR phase and bring the original environment back up to date.</li>
+ <li><strong>Roll back the in-flight Kafka transactions and restart all microservices and application-facing Kafka connectors </strong>to ensure they reconnect to the original primary Kafka cluster and, for microservices, rebuild their internal state.</li>
+ <li><strong>Validate the system again</strong>, using our comparison tools to verify that business data remains consistent after the failover and failback cycle.</li>
+</ol>
+<p>Once the experiment was completed, we removed the temporary Cluster Linking configuration and decommissioned the additional Kafka cluster in <em>Region #2</em>.</p>
+<p>We then restarted the Kafka Connect Input Replicators that had been stopped during the failover. They resumed replicating production events into the isolated <em>Region #1 </em>cluster, allowing the pre-production environment to return to its original architecture and continue serving its initial purpose: providing development teams with a production-like environment.</p>
+<h2>The journey to measuring what matters</h2>
+<p>In a Disaster Recovery scenario, getting services back online is not enough. We need to measure recovery, compare system behaviour and ensure business data remains consistent. Our objective was to evaluate three complementary dimensions:</p>
+<ul>
+ <li><strong>RTO:</strong> How quickly could we restore the technical platform?</li>
+ <li><strong>RPO:</strong> How much data could be missing or delayed during the transition?</li>
+ <li><strong>Business recovery:</strong> Were the resulting business outputs still correct after all the replays, restarts and recovery operations?</li>
+</ul>
+<p>These dimensions are related, but distinct. A platform can be technically available while its business data is still being reconstructed or reconciled.</p>
+<h3>Measuring Recovery Time Objective (RTO)</h3>
+<p>The <strong>Recovery Time Objective (RTO)</strong> defines the maximum acceptable downtime following an outage.</p>
+<p>The actual platform recovery was surprisingly fast. Excluding preparation and measurement activities, technical recovery took approximately <strong>five minutes</strong>.</p>
+<p>The five minutes measured cover the technical switch only (reconfiguration and restart of the microservices and connectors). They do not include incident detection, the decision to trigger the DRP, or communication with dependent teams, which would add to the real-world RTO. This confirmed that Kafka failover itself was not the main challenge.</p>
+<p>The main challenge appeared during state-store reconstruction. Rebuilding state from internal topics, particularly changelog topics, significantly increased Kubernetes memory usage and Java heap consumption. This was especially noticeable for microservices without PVCs (PersistentVolumeClaims). As a result, we increased Kubernetes resource allocations to handle the additional memory requirements.</p>
+<p>The platform recovered quickly. But was the data correct?</p>
+<h3>Measuring Recovery Point Objective (RPO)</h3>
+<p>The <strong>Recovery Point Objective (RPO)</strong> defines the maximum amount of data loss an organization can tolerate following a disaster. To assess our replication gap, we used a simple but effective approach: comparing consumer offsets between two environments:</p>
+<ul>
+ <li><strong><em>Region #1</em>:</strong> Our isolated pre-production reference environment.</li>
+ <li><strong><em>Region #2</em>:</strong> Our Disaster Recovery environment.</li>
+</ul>
+<p>For each matching consumer group, topic and partition, we calculated the offset difference as follows:</p>
+<blockquote>
+ <strong>Offset gap = Region #1 offset − Region #2 offset</strong>
+</blockquote>
+<p>A positive offset gap indicates that <em>Region #2</em> is lagging behind<em> Region #1</em> for the corresponding partition. This comparison allowed us to identify missing records and messages requiring reprocessing. We performed the comparison before and after recovery to evaluate the impact of the failover process and recovery mechanisms.</p>
+<h4>Before the disaster simulation</h4>
+<p>Our initial offset comparison showed:</p>
+<ul>
+ <li><strong>33 missing records</strong> on the <em>Region #2</em> Kafka cluster.</li>
+ <li><strong>93 messages requiring reprocessing</strong> on <em>Region #2</em>.</li>
+</ul>
+<p>These are two distinct indicators, with no direct relationship between them. The first highlights a replication gap observed on the DR cluster at the moment of the failover, while the second identifies messages that still needed to be reprocessed.</p>
+<p>At the time of the exercise, the platform processed around <strong>500 messages per second.</strong> Although the initial gap represented a relatively small number of records compared to the overall traffic volume, its potential business impact could not be assessed solely from the number of missing events.</p>
+<p>It is worth noting that this was a controlled simulation rather than a real disaster scenario. The failover itself was extremely fast, taking approximately one second thanks to a simple environment switch. Cluster Linking had been operating correctly up to that point, so the replication gap was naturally very small.</p>
+<p>In a real disaster, a longer detection and failover window could lead to a larger replication gap.</p>
+<h4>After the disaster simulation</h4>
+<p>Following the rollback of in-flight Kafka transactions and the restart of our microservices and application-facing Kafka connectors (not the Input Replicators 😉), we performed another offset comparison between <em>Region #1</em> and <em>Region #2</em>.</p>
+<p>The initial <strong>33-record gap was no longer observed.</strong> Cluster Linking itself did not catch up, since we had stopped it without waiting. The gap was closed by our own processing: once the in-flight transactions were rolled back, the microservices and connectors resumed from their last committed offsets and processed the events again, which regenerated the records that were missing on <em>Region #2</em>.</p>
+<p>Separately, <strong>our processing analysis identified 93 messages reprocessed</strong> on <em>Region #2</em>. However, reprocessing these messages did not necessarily guarantee that their business effects were correct.</p>
+<p>Our Kafka Streams applications use exactly-once. Since Cluster Linking replicates consumer offsets asynchronously, the committed offsets on the DR cluster can be behind the actual progress, which is why some messages were reprocessed.</p>
+<p>When we analysed the results of this reprocessing, we uncovered another, more subtle challenge: some microservices were not fully idempotent and could apply the same business operation more than once.</p>
+<p>This is where the exercise became interesting. We recovered the missing records, but replaying messages exposed weaknesses in how some applications handled duplicates.</p>
+<p>The key takeaway was clear:</p>
+<blockquote>
+ <strong>No permanent data loss was observed, but successful data recovery did not automatically guarantee business consistency.</strong>
+</blockquote>
+<p>This became one of the most important findings of the exercise.</p>
+<h3>What surprised us the most</h3>
+<p>Looking at the results together, a few findings stood out:</p>
+<ul>
+ <li>State store reconstruction was more resource-intensive than expected.</li>
+ <li>Memory consumption became a significant consideration during recovery.</li>
+ <li>Most recovery issues originated from application design, not infrastructure.</li>
+ <li>Kafka Cluster Linking behaved exactly as expected. The replication mechanism was not where we encountered the biggest challenges.</li>
+</ul>
+<h3>The main issue was not data loss, but duplicate processing.</h3>
+<p>The exercise also revealed that some events were consumed multiple times after failover. This is a normal consequence of replay-based recovery. When applications restart from committed offsets, some records may be processed again. Rather than eliminating it, applications must be designed to handle it safely.</p>
+<p>This raised a much more important question:</p>
+<blockquote>
+ <strong>Can microservices safely consume the same event twice?</strong>
+</blockquote>
+<p>The answer depends on their design.</p>
+<p>And this is where <strong>idempotence becomes critical</strong>.</p>
+<h2>Why idempotence changes everything</h2>
+<p>You've configured your Kafka processing guarantees, carefully managed your consumer offsets and ensured that acknowledgements are handled correctly. Everything should work smoothly… right? Well, not always!</p>
+<p>Technical guarantees do not automatically provide business-level idempotence, especially when external systems or business side effects are involved.</p>
+<p>Consider a simple bakery analogy.</p>
+<h3>A cake made of eight slices 🎂</h3>
+<p>Imagine a microservice responsible for assembling cakes from individual slices.</p>
+<p>Each cake contains 8 slices and the microservice keeps track of how many have been received.</p>
+<h3><strong>Without idempotence 😭 </strong></h3>
+<p>An event replay can trigger the same action more than once. For example, slice number 7 might be counted twice. As a result:</p>
+<ul>
+ <li>The counter becomes incorrect.</li>
+ <li>The cake's state becomes inconsistent.</li>
+ <li>And suddenly, we think we have enough pieces to bake a cake… when we actually do not!</li>
+</ul>
+<h3><strong>With idempotence 🤩</strong></h3>
+<p>Events are identified using business-level identifiers. Previously processed identifiers are tracked. Duplicate events are safely ignored. Each slice has its own unique identifier. The <strong>microservice tracks slice IDs</strong> and produces the cake only once all 8 distinct slices have been received.</p>
+<p>One implementation approach is to use the Kafka Streams Processor API directly. All the business logic is encapsulated within a dedicated processor <em>"Reconstruct the Cake!"</em>, which is responsible for:</p>
+<ul>
+ <li>Ignoring slices that have already been processed.</li>
+ <li>Tracking newly received slices.</li>
+ <li>Preventing duplicates with the slice ID.</li>
+ <li>Producing the cake only when all 8 distinct slices have been collected.</li>
+</ul>
+<p>This provides full control over processing logic and state management.</p>
+<p>👉 Check it out: <a href="https://docs.confluent.io/platform/current/streams/developer-guide/processor-api.html?ref=blogit.michelin.io#defining-a-stream-processor">Confluent documentation – Defining a Stream Processor</a></p>
+<blockquote>
+ <strong>The exercise confirmed that resilient streaming applications are not built around perfect delivery. They are built around safe reprocessing. </strong>
+</blockquote>
+<h2>Key takeaway: Recovery is not just about restarting</h2>
+<p>The failover exercise provided valuable insights into both the strengths and limitations of our architecture.</p>
+<h3>Business Impact Matters More Than Technical Metrics</h3>
+<p>One of the most valuable outcomes was the <strong>Output Record Comparator</strong>, which allowed us to compare downstream outputs and measure real business impact.</p>
+<p>The results highlighted how differently applications behaved when consuming the same Kafka events:</p>
+<ul>
+ <li>Some systems fully reconciled their data.</li>
+ <li>Others revealed synchronisation issues.</li>
+ <li>Certain flows proved more sensitive to duplicate processing.</li>
+</ul>
+<p>This reinforced a key idea:</p>
+<blockquote>
+ <strong>Two applications can consume the same Kafka events and exhibit completely different recovery behaviours. </strong>
+</blockquote>
+<h3>What we learned</h3>
+<p><strong>What worked well</strong></p>
+<ul>
+ <li>Cluster Linking replication behaved as expected.</li>
+ <li>The Active/Passive strategy proved sufficient for our current needs.</li>
+ <li>No records were lost during the exercise, including after failback.</li>
+ <li>Most services recovered and restarted successfully.</li>
+ <li>Our validation tools provided concrete visibility into application behaviour and business outputs.</li>
+</ul>
+<p><strong>Areas for improvement</strong></p>
+<p>The exercise also exposed several challenges that would not necessarily appear during normal operations:</p>
+<ul>
+ <li>State-store reconstruction can be extremely memory-intensive.</li>
+ <li>Several services encountered Java Heap Space issues during recovery.</li>
+ <li>Capacity planning must include recovery scenarios, not only day-to-day workloads.</li>
+ <li>Idempotent application design proved critical in limiting business impact during replay and recovery activities.</li>
+</ul>
+<blockquote>
+ <strong>These findings confirmed that validating a Disaster Recovery Plan is not only about infrastructure resilience. It is equally about understanding how applications behave when processing historical and replayed data.</strong>
+</blockquote>
+<h3>Next steps</h3>
+<p>Two areas still require validation.</p>
+<p><strong>Test recovery under peak business conditions</strong></p>
+<p>This exercise was conducted at a moderate traffic level of approximately <strong>500 messages per second</strong>. Although the architecture behaved as expected, recovery characteristics can change significantly as traffic volumes increase.</p>
+<p>During the exercise, we intentionally stopped Cluster Linking before replication fully caught up and rolled back in-flight transactions. The scenario produced the behaviour we wanted to test, but further validation is required under more demanding production-like conditions, particularly regarding:</p>
+<ul>
+ <li>State-store reconstruction</li>
+ <li>Memory consumption</li>
+ <li>Downstream processing capacity</li>
+</ul>
+<p><strong>Expand testing to downstream consumers</strong></p>
+<p>Our platform acts as an event-driven backbone and exchanges events with many other applications.</p>
+<p>Ultimately, Disaster Recovery validation should extend beyond our platform and include the consumers that depend on these events. Until they participate in similar exercises, our RTO and RPO measurements only reflect our own platform's recovery capabilities, not the recovery of the complete business workflow.</p>
+<p>Future exercises should progressively involve these applications to identify integration gaps and validate end-to-end business recovery.</p>
+<h3>The real lesson</h3>
+<p>The biggest challenge in a Kafka Disaster Recovery Plan is not recovering the infrastructure.</p>
+<p>Recovery is not about bringing a platform back online. It is about ensuring business data remains correct after failover and replay.</p>
+<p>That is the most important lesson from this exercise:</p>
+<blockquote>
+ <strong>In event-driven architectures, idempotence is just as important as disaster recovery itself.</strong>
+</blockquote>
+<p>A Disaster Recovery Plan should never be considered validated after a single successful restart. Recovery scenarios must be tested repeatedly under realistic, and sometimes heavier, workloads to uncover behaviours that normal operations never reveal.</p>
+<p>If there is one takeaway from this experience, it is this:</p>
+<blockquote>
+ <strong>Design as if every event could be delivered twice. Because one day, during a replay, a failover or a disaster recovery exercise, it probably will.</strong>
+</blockquote>
+<p>As Victor Rentea puts it during his Devoxx interview (<a href="https://youtu.be/kItJNla7WAQ?si=WDhfsQxS0L-v_bg6&amp;t=69&amp;ref=blogit.michelin.io">Watch Victor's interview at Devoxx</a>):</p>
+<blockquote>
+ "Well, clearly the top one is designing your consumers to be idempotent and making them resilient."
+</blockquote>
+<p>We started this exercise to validate a Kafka Disaster Recovery Plan. We finished it with a more important conclusion:</p>
+<blockquote>
+ <strong>Infrastructure can be recovered in minutes. Business correctness depends on years of application design choices.</strong>
+</blockquote>
+<h2>A big thank you! 🫡</h2>
+<p>A huge thank you to the whole team for making this Disaster Recovery exercise possible!</p>
+<p>Special shout-out to the key contributors I had the pleasure of working alongside: <a href="https://www.linkedin.com/in/adam-souquieres-49739080/?ref=blogit.michelin.io">Adam Souquieres</a> (our Confluent expert), <a href="https://www.linkedin.com/in/adrien-cal%C3%A9m%C3%A9-5633b269/?ref=blogit.michelin.io">Adrien Calimé</a>, <a href="https://www.linkedin.com/in/alexandre-bosch-167772199/?ref=blogit.michelin.io">Alexandre Bosch</a>, and <a href="https://www.linkedin.com/in/%F0%9F%91%A8%E2%80%8D%F0%9F%92%BB-quentin-joignaud-b75a4b108/?ref=blogit.michelin.io">Quentin Joignaud</a>.</p>
+<p>This exercise required a combination of Kafka expertise, application knowledge, operational experience and business understanding.</p>

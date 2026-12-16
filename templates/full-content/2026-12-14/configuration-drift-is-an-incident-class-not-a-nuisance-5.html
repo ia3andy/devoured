@@ -1,0 +1,26 @@
+<p>Most teams treat drift as hygiene. Someone edited a security group in the console during an incident, a cost tool added tags, or a provider upgrade changed a default. The next plan gets a little noisier and everyone moves on.</p>
+<p>I thought about it that way until I worked on a platform where drift caused incidents every month, and stopped looking like housekeeping.</p>
+<h2><strong>What Drift Looks Like at Scale</strong></h2>
+<p>At Lucid Motors, one Argo CD hub managed 34 Kubernetes clusters across 22 AWS accounts and an OCI tenancy in Jeddah, in five regions. Every cluster ran the same platform baseline: ingress, DNS, certificates, autoscaling, secrets, monitoring and security agents. Before the control plane existed, much of that was configured per cluster and per account, by hand or through one-off pipelines.</p>
+<p>At that size, out-of-band changes are a certainty. Someone patches a value on one cluster to get through an incident. Someone else fixes the same problem a different way on another cluster. Neither change makes it back to Git. Weeks later an unrelated deploy goes out, the manual edit is reverted without anyone noticing, and the original incident comes back. By then nobody remembers why. The diff itself was never the problem. The problem was the intent behind it, which nobody wrote down.</p>
+<p>We counted it. Tickets tagged as configuration drift averaged 24.3 a month before we changed how the platform worked.</p>
+<h2><strong>Why Alert-Based Drift Reporting Dies</strong></h2>
+<p>The usual first step is detection: run a scheduled plan or diff, and alert when the result isn’t empty. That works for about a month.</p>
+<p>Then it fails for three reasons. The alert has no owner, because drift in a shared module belongs to everyone. There is no review step, so the only possible action is “go and look.” And there is no closure. An alert that fires every morning for the same unresolved drift turns into background noise, and the new drift that matters looks exactly like the old drift nobody fixed.</p>
+<p>Detection was never the hard part. The hard part is deciding what to do about each difference and then doing it.</p>
+<h2><strong>The Fix: Every Finding Becomes a Reviewed Change</strong></h2>
+<p>We ended up with two approaches for two layers.</p>
+<p>For Kubernetes configuration, we removed the room for differences to exist. Each cluster was described by a single values file of about twenty keys, and everything else was generated from it: Argo CD Applications, IAM role names, DNS delegation and cost tags. The controller reconciled live state back to Git continuously. An out-of-band change was either written back to the file through a merge request or reverted. Over a 90-day window after cutover, drift fell to 0.9 incidents a month, and the controller corrected each one within its reconciliation interval.</p>
+<p>We made one deliberate exception. Automatic pruning was turned off for cluster and control plane objects to prevent a reverted commit from automatically deleting a running cluster through pruning. Automatic correction is the right call when a mistake affects one workload. It is the wrong call when a mistake affects a whole account.</p>
+<p>That exception explains why Terraform needs a different answer. Cloud infrastructure drift shouldn’t always be reverted automatically, because sometimes the manual change is the correct one. Each finding needs a judgment: import the resource, update the code to match, or revert the cloud.</p>
+<p>I built a small agent to handle that step. On a schedule, it plans all of our Terraform projects in parallel through our review tooling. For each project with drift, it sends the plan and the module’s source files to a language model in one request. The model drafts a fix, often an import block, and the agent opens a merge request. Atlantis then plans the merge request, and that plan is the real check on the model’s work. A person approves and applies the change. The agent has read-only cloud infrastructure credentials and can’t apply anything.</p>
+<p>The model wasn’t what made this stick. The format of the output was. Each project gets its own merge request, reviewed by the team that owns the module, and the agent posts one summary instead of a stream of alerts. Drift went from an interruption to a short review at the start of the day.</p>
+<h2><strong>What Transfers to Smaller Estates</strong></h2>
+<p>Most of it does.</p>
+<ul>
+ <li><strong>Derive configuration instead of copying it.</strong> Anything duplicated by hand is where drift shows up first. At Lucid, the one list we still maintained by hand was the first thing to drift.</li>
+ <li><strong>Turn findings into merge requests, not alerts.</strong> A merge request has an owner, a diff, a review and an end state.</li>
+ <li><strong>Let the plan do the verification.</strong> Before anyone reads a proposed fix, plan it again. If the plan shows unintended changes, the fix isn’t done.</li>
+ <li><strong>Decide where automatic correction stops, and write it down.</strong> Workloads, yes. Accounts and control planes, no.</li>
+</ul>
+<p>The control plane itself doesn’t transfer. A hub built for 34 clusters is overhead a team with three clusters doesn’t need. The habit does: drift is a change, and every change needs an owner.</p>

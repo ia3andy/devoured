@@ -1,0 +1,70 @@
+<h1>Accurate, trustworthy agents via OKF concepts and Apache Ossie models</h1>
+<p>If you’ve started to use agents to report on business metrics, you know that agents often struggle with metrics that aren’t numerically defined, but simply described with text; when agents have a lot of room for interpretation, things can go sideways, fast.</p>
+<p>Alongside Open Knowledge Format v0.3, we recently launched <strong>OKF use cases</strong>: community guides for using the Open Knowledge Format (OKF) with other industry standards. Each guide covers what belongs in OKF versus other standards, how to link them, and how agents should use them together, with a complete example you can copy. To kick things off, today we're publishing the first OKF use case: <strong>OKF + semantic models, using Apache Ossie</strong> (formerly OSI).</p>
+<h3>Why semantic models and OKF need each other</h3>
+<p>Semantic models precisely define datasets, relationships, fields, and metric expressions so a number is computed the same way every time. OKF captures the context around those definitions — why a metric is defined a certain way, which breakdowns produce misleading numbers, which fields are restricted by privacy policy, and who approved them — giving agents both the exact calculation from the semantic model and the context plus guardrails for when and how to use it from OKF. To show how this works in practice, our guide pairs OKF with Apache Ossie, an open, vendor-neutral semantic model interchange format. The practices outlined in this guide can be applied to any other semantic model framework.</p>
+<p>This matters when helping agents work with business knowledge, which falls into three levels of rigor:</p>
+<table>
+ <thead>
+  <tr>
+   <th></th>
+   <th><strong>Is a number involved?</strong></th>
+   <th><strong>Is it defined precisely enough to compute?</strong></th>
+   <th><strong>Example</strong></th>
+  </tr>
+ </thead>
+ <tbody>
+  <tr>
+   <td><strong>Business context</strong></td>
+   <td>No</td>
+   <td>n/a</td>
+   <td>Why the sales regions were reorganized</td>
+  </tr>
+  <tr>
+   <td><strong>Described metric</strong></td>
+   <td>Yes</td>
+   <td>No</td>
+   <td>"Health score blends usage, tickets, and exec engagement"</td>
+  </tr>
+  <tr>
+   <td><strong>Modeled metric</strong></td>
+   <td>Yes</td>
+   <td>Yes</td>
+   <td>Net revenue retention, defined in a semantic model</td>
+  </tr>
+ </tbody>
+</table>
+<p>Of the three, agents struggle most with described metrics. Because the description sounds computable, an agent will invent whatever joins and thresholds the prose leaves out. The result may look right, but it can't be checked, and often disagrees with finance’s definition of the metric. Pairing OKF with Ossie turns described metrics into modeled ones in two stages.</p>
+<h3>Stage one: link a concept to a model at a reviewed version</h3>
+<p>In OKF, each unit of business knowledge is a Markdown file called a concept, with a YAML header at the top. Two header fields (<code>semantic_model</code> and <code>semantic_model_version</code>) specify the path to the Ossie model file and record the SHA-256 hash of the exact model version that was reviewed:</p>
+<pre><code>type: Semantic Model
+title: Revenue model
+semantic_model: /domains/revenue/models/revenue.ossie.yaml
+semantic_model_version: sha256:9f3c1a…</code></pre>
+<p>The concept's text can then reference specific entities in the model using a <code>#kind:name</code> fragment:</p>
+<pre><code>Prefer net_revenue_retention over raw expansion arithmetic; it already nets downgrades. employee.full_name exists in the model and is closed to reporting under privacy policy PRV-4.</code></pre>
+<p>A single concept can cover an entire model without needing a separate file for every metric. Instead of writing SQL, the agent requests a metric and the fields to group or filter by, using the names defined in the model. If the hash no longer matches, consumers know the model changed after the concept was approved.</p>
+<h3>Stage two: declare the approved query surface for a metric</h3>
+<p>For critical metrics, a concept can define an approved query surface, which is the exact list of dimensions an agent is allowed to group, filter, or sort that metric by:</p>
+<pre><code>type: Metric
+title: Net revenue retention
+semantic_model: /domains/revenue/models/revenue.ossie.yaml
+semantic_model_version: sha256:9f3c1a…
+metric: net_revenue_retention
+dimensions: [account.segment, account.region, account.industry, product.family, employee.team, date_dim.fiscal_quarter, date_dim.fiscal_year]
+default_time_dimension: date_dim.fiscal_quarter</code></pre>
+<p>The list is exhaustive and covers grouping, filtering, and ordering. In the above example, a request for net revenue retention (NRR) by <code>date_dim.fiscal_month</code> is refused because NRR is a cohort ratio tracked quarterly or annually; monthly slices are noisy, and averaging monthly percentages doesn't equal quarterly NRR. By contrast, a separate concept for annual recurring revenue (ARR) in the same model can allow monthly breakdowns, since month-end ARR is a valid point-in-time snapshot. A request for NRR by <code>employee.full_name</code> is also refused, whether for grouping or filtering, under the privacy rule from stage one. Because the concept's body documents why those dimensions are excluded, rejected requests return a clear explanation.</p>
+<h3>Designed for incremental adoption</h3>
+<p>A few properties make OKF with Apache Ossie practical to adopt:</p>
+<ul>
+ <li><strong>Stage two only adds to stage one.</strong> Moving a concept from stage one to stage two just adds three YAML fields without rewriting existing content. You only need stage two for high-stakes metrics like NRR; everything else in a large model can stay at stage one.</li>
+ <li><strong>Each metric is approved separately.</strong> Declaring an approved query surface for NRR doesn't close off ARR or the rest of the model.</li>
+ <li><strong>It follows the same idea as attested computation.</strong> Just as OKF's attested computations let an agent pass parameters to a reviewed query instead of writing SQL, here the agent only chooses an approved metric and dimensions from the semantic model.</li>
+ <li><strong>No new query engine or runtime to deploy.</strong> OKF doesn't execute queries. Your existing semantic layer and query tools still build and run the query, while the OKF concept documents what the result means and which dimensions are approved.</li>
+</ul>
+<h3>Try it</h3>
+<p>You can find the full guide, with an end-to-end Ossie model, three concepts, and a table of accepted and refused requests, at <code>usecases/ossie/</code>.</p>
+<p>Try it on a semantic model you already have: Start with a single stage-one concept for the whole model, then declare a stage-two query surface for the one or two metrics your agents get asked about most.</p>
+<h3>What's next</h3>
+<p>This is the first OKF use case guide, with more to come. Good next candidates include data contracts, OpenAPI specs, dbt projects, and data catalogs. If you pair OKF with a standard, please send us a proposal. A rough first draft is welcome. Open a pull request that adds a folder under <code>usecases/</code> with a <code>.md</code> file in it, and we'll refine it together in review.</p>
+<p>To view the spec, samples, use cases, and reference implementations, visit github.com/open-knowledge-format/open-knowledge-format.</p>

@@ -1,0 +1,85 @@
+<p>Realtime Replay is now generally available.</p>
+<p>If you've built chat, a live feed, or a multiplayer app on Realtime Broadcast, you've seen this happen. A phone goes offline or a browser tab sleeps, Broadcast keeps delivering to everyone who's still connected, and when that person comes back, the messages they missed are gone.</p>
+<p>Replay fixes that. Add <code>persist</code> to the messages you want to keep, and when a user joins or reconnects, Realtime replays the ones they missed. Replay is no longer limited to messages sent from your database: you can store and replay messages sent from a client library or the REST API too. Try it on <a href="https://multiplayer.dev/">multiplayer.dev</a>: join the chat and you'll see the latest messages from before you arrived.</p>
+<p>Stored messages go into <code>realtime.messages</code>, a table in your own Postgres database, so you can query them with SQL like any other rows. RLS policies on that table decide who can store and replay messages.</p>
+<p>Customers have been running Replay in production for months. Last week, Realtime replayed 8.9 million messages, with a median replay time of 7 ms. Since the first release, we've reworked how Realtime delivers and stores messages, raised the replay limit from 25 to 100 messages, and added protection under load.</p>
+<h2>What you can build</h2>
+<ul>
+ <li>Give late joiners context. When a user joins a chat room, live event feed, or dashboard, they first see the latest messages.</li>
+ <li>Show what's new right now. Store news items, scores, or status updates with a short expiry. A client that joins sees the latest ones, and Replay stops returning each one once it expires.</li>
+ <li>Replay a session step by step. Store each step of a multiplayer session, such as an AI agent run, a chat, or a game. New viewers replay the most recent steps, in the order they were sent.</li>
+</ul>
+<blockquote>
+ <p>Structured is built around one idea: plan your day on your phone, finish it on your Mac, check it on your watch. Supabase Realtime keeps every device in sync the moment a task changes, so for more than a million planners it always feels like a single timeline. It just works, and it let us focus on the product instead of building sync infrastructure ourselves.</p>
+</blockquote>
+<p><strong>Leo Mehlig</strong>, Founder of Structured</p>
+<h2>What it took to get to GA</h2>
+<p>Replay runs on Broadcast, the infrastructure behind every Realtime channel. Before putting a GA label on it, we wanted Broadcast to be faster and harder to break, and storing messages to be safe for your database.</p>
+<p><strong>Faster delivery when many subscribers are connected.</strong> Realtime runs on a cluster of servers, called nodes, in each region, and every client connects to one of them. Broadcasts between regions now go through <a href="https://github.com/supabase/realtime/pull/1580">one node per region</a>, and within a region, a broadcast is <a href="https://github.com/supabase/realtime/pull/2073">routed only to the nodes that have subscribers</a>. When a node then delivers the message to its subscribers, it shares one copy of the encoded message across all of them instead of copying it for each subscriber. In our benchmark of a single broadcast to 1,000 subscribers on one node, a 10 KB message went from 37 ms to 1 ms, and a 1 MB message from 3.9 seconds to 10 ms. The full numbers are in <a href="https://github.com/supabase/realtime/pull/2405">realtime#2405</a>.</p>
+<p><strong>Stable under load.</strong> Each connection has a limit on how many broadcasts it can send per second. Realtime slows down a client that sends faster, and its extra messages wait in a queue. If that queue gets too long, Realtime <a href="https://github.com/supabase/realtime/pull/2659">stops the channel</a> and sends the client an error. Before, the queue could grow until the channel ran out of memory.</p>
+<p><strong>Storing messages doesn't slow down delivery.</strong> To replay a message later, Realtime stores it in your database. <a href="https://github.com/supabase/realtime/pull/2022">Delivery doesn't wait for that write</a>, so subscribers get the message right away. With <code>ack: true</code>, the sender gets confirmation once the message is stored.</p>
+<p><strong>Storing protects your database.</strong> Realtime <a href="https://github.com/supabase/realtime/pull/2627">caps how many messages each connection can store per second</a>. It writes them in batches, and if your database starts failing, writes pause until it recovers.</p>
+<p><strong>More messages per replay.</strong> A client can now replay up to 100 messages when it joins, up from 25. The default stays at 25. Messages come back in the order each sender sent them, including messages <a href="https://github.com/supabase/realtime/pull/2202">sent in the same database transaction</a>.</p>
+<p><strong>Better observability.</strong> We now measure <a href="https://github.com/supabase/realtime/pull/1599">replay latency</a>, <a href="https://github.com/supabase/realtime/pull/2645">replayed messages per project</a>, and <a href="https://github.com/supabase/realtime/pull/2693">end-to-end broadcast latency</a>, so we catch problems in any project before you do.</p>
+<h2>Get started</h2>
+<p>Using a coding agent? The Replay section of the Broadcast guide has a prompt you can paste into your agent to add Replay to your app.</p>
+<p><strong>1. Allow users to send, store and read</strong></p>
+<p>Realtime checks the RLS policies on <code>realtime.messages</code> before it stores or replays a message, so start with the policies.</p>
+<p>Replay and <code>persist</code> work on private channels (channels created with <code>private: true</code>). To send and store, a user needs an <code>insert</code> policy on <code>realtime.messages</code> that allows two values in the <code>extension</code> column: <code>broadcast</code> to send, and <code>persistence</code> to store.</p>
+<pre><code>create policy "authenticated can send and store broadcast on topic"
+on "realtime"."messages"
+for insert
+to authenticated
+with check (
+  (select realtime.topic()) = 'room:1'
+  and realtime.messages.extension in ('broadcast', 'persistence')
+);</code></pre>
+<p>Everyone who joins the channel needs a <code>select</code> policy, and that same policy lets them replay messages.</p>
+<pre><code>create policy "authenticated can read all messages on topic"
+on "realtime"."messages"
+for select
+to authenticated
+using (
+  (select realtime.topic()) = 'room:1'
+);</code></pre>
+<p><strong>2. Join the channel and replay missed messages</strong></p>
+<p>Set <code>replay</code> when you create the channel:</p>
+<pre><code>const channel = supabase.channel('room:1', \{
+  config: \{
+    private: true,
+    broadcast: \{
+      ack: true,
+      replay: \{
+        since: Date.now() - 60 * 60 * 1000,
+        limit: 10,
+      },
+    },
+  },
+})
+
+channel
+  .on('broadcast', \{ event: 'message' }, (payload) =&gt; \{
+    if (payload?.meta?.replayed) \{
+      console.log('Replayed message: ', payload)
+    } else \{
+      console.log('This is a new message', payload)
+    }
+  })
+  .subscribe()</code></pre>
+<p>Replayed messages arrive in the same <code>broadcast</code> handler as new ones, with <code>meta.replayed</code> set to <code>true</code>.</p>
+<p><strong>3. Send a message with <code>persist</code></strong></p>
+<p>Add <code>persist</code> to a send to store the message for replay. Use it for messages worth replaying, like chat messages, game moves, or document edits, and skip short-lived ones like typing indicators.</p>
+<pre><code>// Stored for 72 hours, or set persist: \{ ttl } in seconds
+const result = await channel.send(\{
+  type: 'broadcast',
+  event: 'message',
+  payload: \{ text: 'Hello' },
+  persist: true,
+})
+console.log(result) // 'ok' when delivered and stored</code></pre>
+<ul>
+ <li>Update <code>supabase-js</code> to 2.119.0 or later to send with <code>persist</code>.</li>
+ <li>For the RLS policies private channels need, read the Realtime authorization guide.</li>
+ <li>If you already use Broadcast, nothing changes until you add <code>persist</code> to a send. Replay still returns messages you send with Broadcast from the Database.</li>
+</ul>
+<p>Realtime Replay is available today on all Supabase projects and in local development, at no extra cost. Try it out, and share your feedback on the <a href="https://github.com/supabase/realtime">Realtime GitHub repo</a>.</p>

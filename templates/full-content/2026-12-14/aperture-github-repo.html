@@ -1,0 +1,106 @@
+<h1>Aperture</h1>
+<p><strong>See what your agents are doing.</strong></p>
+<p>Aperture is agentic security observability: a lightweight cross-platform sensor (macOS / Linux / Windows, ~10 MB static binary) and a central server that answer the questions security teams actually ask about AI agents on their fleet:</p>
+<ol>
+ <li><strong>What agents are running, where, and as whom?</strong> — inventory + attribution</li>
+ <li><strong>What can each agent reach?</strong> — tools, MCP servers, credentials, blast radius</li>
+ <li><strong>What did each agent actually do?</strong> — action-grain audit trail</li>
+ <li><strong>Was any of it risky?</strong> — lethal-trifecta scoring, exfiltration signals, findings</li>
+ <li><strong>Can we stop it?</strong> — observe → enforce: holds, blocks, mid-flight kill switch</li>
+</ol>
+<p>What makes it different:</p>
+<ul>
+ <li><strong>Post-quantum only, end to end.</strong> ML-KEM-1024 sealing, ML-DSA-65/87 signatures, AES-256-GCM. No RSA/ECDH/X25519 anywhere in controlled code paths — a CI audit fails the build on classical asymmetric primitives. Releases carry an ML-DSA-87 root signature you can verify offline.</li>
+ <li><strong>Observe before enforcing.</strong> The policy engine first records the decisions it <em>would</em> make and publishes projection reports; enforcement (allow / hold / block / redact) is opt-in, class-by-class, fail-closed.</li>
+ <li><strong>Privacy invariants, CI-tested.</strong> Raw secrets never leave the device (on-device redaction); prompt text never lands in the database; transcripts are opt-in and sealed ciphertext-only; findings are leads for a human, never automated conclusions about people.</li>
+ <li><strong>Dedup by design.</strong> Deterministic ids everywhere; re-pushes merge, never double-count; findings recur on one row instead of flooding.</li>
+ <li><strong>Decisions live in the system of record.</strong> Holds, approvals, access reviews, revocations, and every retrieval are audit-logged — a chat thread is not evidence.</li>
+</ul>
+<h2>Status</h2>
+<p><strong>v0.11.x</strong> — feature-complete: detection, enforcement, governance, coverage, interop, and dashboard surfaces are all shipped. Releases are cut automatically every 5 commits to main, with signed checksums and six prebuilt sensor binaries.</p>
+<table>
+ <thead>
+  <tr>
+   <th>Component</th>
+   <th>What ships</th>
+  </tr>
+ </thead>
+ <tbody>
+  <tr>
+   <td><code>sensor/</code> (Go)</td>
+   <td><strong>21 source surfaces</strong> (Claude Code, Codex, Cursor IDE + CLI, OpenCode, Gemini CLI, Copilot CLI, VS Code/Copilot Chat, Roo/Cline family, Goose, Aider, Warp, Zed, Continue, Amp, LM Studio, Qwen Code, Kiro, OpenHands, Claude Desktop/Cowork, ChatGPT Desktop); browser/OS-assistant usage metadata; MCP/credential/hook/skill/inventory discovery; <strong>prompt-secret detection + prevention hook</strong>; on-device redaction; lossless sealed push; self-healing collector (launchd/systemd/Scheduled Task); sealed capture; opt-in enforcement (decision endpoint, kill switch, MCP proxy with result redaction); decoy planting/watch; <strong>vault migration</strong> (Bitwarden MCP preferred, bw/op CLI); release verification</td>
+  </tr>
+  <tr>
+   <td><code>server/</code> (TypeScript)</td>
+   <td>Sealed ingest (dedup, fail-closed); Postgres persistence + append-only migrations; identity graph + Agent 360; findings engine; observe-mode policy + projections; signed policy bundles + session capabilities; destination policy; governance (holds, decoys, access reviews); tamper-evident audit chain; credential-posture grades; RBAC + OIDC; export registry (13 datasets); Slack alerts; retention; trends; OTLP ingest; Docker image + dashboard</td>
+  </tr>
+  <tr>
+   <td><code>web/</code> (React)</td>
+   <td>Token-gated SPA at <code>/app</code>: overview with trend sparklines, paginated sessions/actions browsers with machine/tool/user/date filters, findings + evidence drawer, agents, machines, posture, policy, holds, governance, billing, coverage</td>
+  </tr>
+  <tr>
+   <td><code>client/</code> (TS)</td>
+   <td><code>@aperture/client</code> — zero-dependency SDK; OpenAPI 3.1 at <code>/api/openapi.json</code>; read-only MCP tools at <code>/mcp</code></td>
+  </tr>
+  <tr>
+   <td><code>contract/</code></td>
+   <td>Shared event fixtures + cross-language PQC vectors, tested by both pipelines</td>
+  </tr>
+ </tbody>
+</table>
+<h2>Quick start</h2>
+<h3>Server + dashboard (one command)</h3>
+<p>Requires Docker with Compose v2. From the repository root:</p>
+<pre><code>./scripts/quickstart.sh --no-open</code></pre>
+<p>The script will:</p>
+<ol>
+ <li>copy <code>.env.example</code> to <code>.env</code> (gitignored, mode <code>0600</code>),</li>
+ <li>build the server + dashboard image,</li>
+ <li>generate an ML-KEM-1024 ingest keypair into <code>.env</code>,</li>
+ <li>start Postgres and the server, then</li>
+ <li>seed a clearly synthetic fleet (3 sessions, 25 actions, findings, browser/assistant usage, and spend trends) and mint a human dashboard token.</li>
+</ol>
+<p>Open <strong>http://127.0.0.1:8788/app</strong> and enter the <strong>Dashboard token</strong> it prints. Repeat runs reuse the same login and are idempotent. Set <code>APERTURE_DEMO=0</code> for an empty server; the demo password/token are for local evaluation only — replace them before exposing the server.</p>
+<p>To point a sensor at the same server, use the <strong>Sensor token</strong> and public key printed by the script (the sensor uses a different credential class from the dashboard):</p>
+<pre><code>export APERTURE_SERVER_URL=http://127.0.0.1:8788
+export APERTURE_TOKEN=&lt;sensor-token&gt;
+export APERTURE_INGEST_PUBLIC_KEY=&lt;public-key-from-.env&gt;
+./aperture-sensor push</code></pre>
+<p>The sensor is independently distributed:</p>
+<pre><code># Verify the release (ML-DSA-87 root signature)
+aperture-sensor verify-release SHA256SUMS.txt SHA256SUMS.txt.sig
+shasum -a 256 -c SHA256SUMS.txt
+
+# Scan this machine — read-only, nothing leaves the box
+./aperture-sensor scan
+./aperture-sensor push --dry-run     # preview what would ship
+./aperture-sensor doctor             # sources, state, remote auth, collector</code></pre>
+<h3>Server configuration</h3>
+<p><code>.env.example</code> documents the supported settings. The server image runs as a non-root user, applies append-only migrations at boot, and exposes <code>GET /healthz</code> (liveness) plus <code>GET /readyz</code> (DB readiness). SIGTERM/SIGINT allow in-flight requests to finish before Postgres is closed. Run the readiness doctor after changing configuration:</p>
+<pre><code>docker compose exec server node dist/cli/main.js doctor</code></pre>
+<p>Common production additions:</p>
+<ul>
+ <li><code>APERTURE_POLICY_SIGNING_SEED</code> — vault-only ML-DSA-65 seed that signs policy bundles; sensors refuse unsigned bundles when a key is configured</li>
+ <li><code>APERTURE_HOST_POLICY</code> — JSON egress rules, e.g. <code>\{"paste.rs":"block","*.corp.example.com":"allow"}</code></li>
+ <li><code>APERTURE_CAPTURE_PUBLIC_KEY</code> / <code>APERTURE_CAPTURE_PRIVATE_SEED</code> — sealed transcript retrieval</li>
+ <li><code>APERTURE_SLACK_WEBHOOK_URL</code> — finding and STEP_UP alerts</li>
+ <li><code>APERTURE_OIDC_*</code> — federated sign-in</li>
+ <li><code>APERTURE_AUTH_FAILURE_LIMIT</code> / <code>APERTURE_AUTH_FAILURE_WINDOW_SECONDS</code> — per-client bearer throttling</li>
+ <li><code>APERTURE_TRUST_PROXY=1</code> — trust <code>X-Forwarded-For</code> only when a trusted proxy overwrites it</li>
+ <li><code>APERTURE_LOG_FORMAT=json</code> — emit timestamped JSON lifecycle/metric lines with credential-shaped fields redacted</li>
+</ul>
+<h3>Enforcement (opt-in)</h3>
+<pre><code>./aperture-sensor enforce --port 8790        # loopback decision endpoint
+./aperture-sensor hooks install --tool all   # wire Claude Code, Codex, Gemini CLI, OpenCode
+./aperture-sensor mcp-proxy -- &lt;mcp-server&gt;  # gate tools/call before forwarding</code></pre>
+<p>Policy bundles are ML-DSA-65 signed — a stolen bearer token alone cannot weaken policy. Shell network commands are classified and gated against host egress rules; live holds become STEP_UP approval requests. Cooperative enforcement stops mistakes and prompt injection — a fully hostile process needs a sandbox/VM.</p>
+<p>Server-side: <code>POST /api/v1/enforce/revoke</code> stops an agent's next call mid-flight; approving a hold grants a time-boxed, scoped exception.</p>
+<h2>Development</h2>
+<pre><code>cd sensor &amp;&amp; go test ./...                   # Go 1.27.5
+cd server &amp;&amp; npm install &amp;&amp; npm test         # Node &gt;= 22
+cd web &amp;&amp; npm install &amp;&amp; npm run build
+node scripts/interop.mjs                     # cross-language PQC contract
+node scripts/audit-crypto.mjs                # PQC-only rule</code></pre>
+<p>House rules: strict TS, ESM-only, Zod schemas are the single source of truth, migrations append-only, <strong>PQC-only crypto</strong>.</p>
+<h2>License</h2>
+<p>BSD 3-Clause.</p>
