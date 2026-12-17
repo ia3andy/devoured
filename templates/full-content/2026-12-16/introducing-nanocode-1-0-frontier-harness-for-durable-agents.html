@@ -1,0 +1,59 @@
+<h1>Introducing Nanocode 1.0: Frontier harness for durable agents</h1>
+<p>Today we are open-sourcing <strong>Nanocode 1.0</strong>, a durable agent harness for running frontier coding agents in the cloud. Across frontier models on Terminal Bench 4.1, Nanocode is competitive with each lab's own frontier harness while outperforming existing harnesses by orders of magnitude on durability, resource usage, and cost. It is built in Rust, compiles to TypeScript/WASM, and runs in production across Pyramid (Tempo's internal agent platform) and Centaur (Paradigm's open-source agentic infrastructure).</p>
+<p>Nanocode 1.0 is built around six ideas:</p>
+<ol>
+ <li><strong>Harness-model co-design:</strong> Ride each lab's native harness-model co-design (Codex, Claude, Antigravity) or keep the loop minimal like Pi.</li>
+ <li><strong>Cloud agents are a database problem:</strong> Store session state in one append-only log in SQLite, Postgres, or Durable Objects so any stateless worker can resume a session in milliseconds.</li>
+ <li><strong>Code Mode:</strong> Compose tools, parallel fan-out, and subagent swarms inside a single embedded JavaScript cell so only the reduced answer enters context.</li>
+ <li><strong>Lazy sandboxes:</strong> Compile the shell, git, JS, and Python sandbox stack to WebAssembly to run turns in-process against a virtual filesystem, and boot a container only when a turn actually needs one.</li>
+ <li><strong>The Hands protocol:</strong> Keep the brain and secrets in the cloud, and let any laptop, build box, or GPU machine dial outbound as a Hand with zero open ports and no Tailscale or VPN required.</li>
+ <li><strong>Built for Machine Payments:</strong> Native HTTP 402 support via MPP so agents pay for models, APIs, and compute on Tempo under strict policy caps.</li>
+</ol>
+<h2>Harness-model co-design</h2>
+<p>Frontier labs spend huge amounts of money tuning their models to their deployed harnesses: system prompts, tool schemas, thinking styles, and error formats. Wrapping every model in one generic prompt leaves real capability on the table.</p>
+<p>Nanocode ships native backends for Codex, Claude, Antigravity (Google's agent harness), and Pi, all sharing one durable runtime and tool layer. You can run each model the way its lab trained it, or swap in a minimal loop like Pi, and switch harnesses mid-thread as models evolve.</p>
+<p>Below are our Terminal Bench 4.1 results (thinking: max), generated and reproducible with nanoeval. Nanocode matches or edges out each lab's official harness at comparable or lower cost per pass, while staying fully durable end to end.</p>
+<h2>Cloud agents are a database problem</h2>
+<p>Most agent harnesses store sessions as growing JSONL files or per-step SQLite rows on a single machine. As sessions get longer, storage and write volume grow quickly, and resuming a session requires replaying its full history.</p>
+<p>Our durability backend <strong>GateLog</strong> models an agent session as a single append-only log backed by SQLite, Postgres, or Cloudflare Durable Objects. Each turn writes one compressed row, moves large tool outputs to side blobs, and writes periodic snapshots, keeping storage, per-turn writes, and resume latency flat even at 6,400 turns.</p>
+<p>Keeping writers and readers off each other's path does the rest. Any stateless worker can pick up a turn, commit one row to GateLog, and exit. Live UIs, streaming views, and search tail the log asynchronously, so a thousand people watching an agent run never slow the agent down.</p>
+<p>The same design carries straight over to Cloudflare Durable Objects. Instead of running the entire harness inside a Durable Object and paying wall-clock duration while waiting on an LLM, we treat the Durable Object as a sharded database per agent. Stateless Workers run the harness (billing CPU time rather than idle LLM wait), waking the Durable Object only long enough to append one row before it hibernates.</p>
+<p>To achieve these numbers, we made two conscious tradeoffs:</p>
+<ol>
+ <li><strong>No in-place tree forking:</strong> Each session is a single linear append-only log rather than a branching tree of per-message rows. That is what lets GateLog write one row per turn instead of ~148 normalized rows per turn (forking starts a new session from a snapshot instead of branching in place).</li>
+ <li><strong>No mid-stream or read-only commits:</strong> If a worker crashes mid-stream or while running read-only tool calls, GateLog drops the partial stream and replays those reads on resume instead of flushing every token or read to disk. External side effects (like posting a comment or sending a payment) are still fenced so they never run twice.</li>
+</ol>
+<h2>Code Mode: compose tools in code, not context</h2>
+<p>Suppose an agent needs to scan 20 service logs for the highest error count, or check CI across a dozen open PRs. Parallel tool calls save round trips, but still dump every raw tool response straight into context. Either the harness truncates data, or the model pays to carry hundreds of thousands of noisy tokens into every later turn.</p>
+<p>Like Cloudflare, OpenAI, Anthropic, and Pi, Nanocode supports <strong>Code Mode</strong> out of the box. Every tool is exposed as an async JavaScript function inside a minimal embedded JS runtime. The model writes one short script that fans out with <code>Promise.all</code>, filters and aggregates locally, and emits only the answer via <code>text()</code>.</p>
+<p>That same JS cell scales from one log query to an entire multi-agent swarm. A parent agent can spawn clean-room subagents with typed <code>output_contract</code> schemas, await them with <code>wait_agent</code>, and reduce their structured results in one cell while keeping every subagent's own state durable in GateLog.</p>
+<h2>Lazy sandboxes: zero containers by default</h2>
+<p>Most agent turns do not need a Linux container: searching repos, editing files, querying databases, calling APIs, or analyzing spreadsheets should not pay a multi-second container cold start or leave an idle VM burning money while the model thinks.</p>
+<p>Nanocode runs these turns in-process against a database-backed virtual filesystem with read-only GitHub mounts and copy-on-write edits. The sandbox stack (a POSIX shell with <code>rg</code>, <code>jq</code>, <code>awk</code>, <code>sed</code>, and <code>git</code>, the Code Mode JS runtime, and Python) compiles to WebAssembly for Cloudflare Workers and Durable Objects, and runs natively on Rust hosts. Only when a turn needs a native toolchain (<code>cargo test</code>, Docker, a browser, or a GPU) does Nanocode wake a remote Hand, sync the modified files, run the command, and let the Hand go back to idle.</p>
+<h2>The Hands protocol: cloud brain, any device as a hand</h2>
+<p>Running the agent loop on a laptop means it dies when you close the lid; running it only in a cloud container cuts it off from your local repos, browser sessions, and hardware.</p>
+<p>Nanocode splits the <strong>brain</strong> (model loop, GateLog, API keys) from the <strong>Hands</strong> (execution nodes). Any machine behind any NAT or firewall (a laptop, an ephemeral cloud container, or a build/GPU box) can join as a Hand by dialing outbound to the brain over WebSocket with zero open ports and no Tailscale or VPN required; if you already run a Tailscale mesh, the brain can optionally lazy-dial Hands over it too. API keys stay on the brain, and Hands never talk to model providers directly.</p>
+<p>Because Code Mode and Hands compose, a single JavaScript cell can target multiple devices at once by passing <code>hand: "&lt;name&gt;"</code> to any tool call.</p>
+<h2>Built for Machine Payments</h2>
+<p>Agents that run autonomously in the cloud need to pay for what they use without an operator copying API keys or credit cards into every sandbox.</p>
+<p>Nanocode speaks HTTP <code>402</code> natively via the Machine Payments Protocol (MPP) on Tempo. Every model call, spawned tool, subagent, or Code Mode cell runs behind Nanocode’s MPP proxy with zero wallet keys or payment code: streaming inference opens a pay-as-you-go <code>session</code> signing off-chain vouchers as tokens arrive, while an agent can literally <code>curl</code> a paid <code>402</code> tool for a one-time <code>charge</code> and it just works. The proxy handles the entire signing dance back and forth, checking spend caps, retrying with <code>Payment-Authorization</code>, logging each <code>payment-receipt</code> in GateLog, and returning plain <code>200</code> responses straight back to the caller.</p>
+<h2>What's next</h2>
+<p>Everything in Nanocode 1.0 is open-source today, and we are building the next layer on top of it:</p>
+<ul>
+ <li><strong>Cloud deployment:</strong> <code>durable-cloudflare</code>, <code>durable-vercel</code>, and <code>nanocloud</code> are live today; we are hardening multi-tenant deployment and Hands orchestration across them.</li>
+ <li><strong>Self-improving harnesses:</strong> <code>nanoevolve</code> runs autonomous evolutionary optimization over harnesses, prompts, and tools, using Nanocode's durable runtime to evaluate thousands of variants in parallel.</li>
+ <li><strong>Rebuilding the stack for agent swarms:</strong> Traditional developer tools become the bottleneck once hundreds of agents work in parallel. Scaling agent swarms means turning compilers, version control, and compute orchestration into database problems. We are working on: 
+  <ul>
+   <li><code>nanorust</code>: hosted Rust compiler with no LLVM and a shared content-addressed build cache.</li>
+   <li><code>nanoversion</code>: server-native version control over object storage, like Anthropic's Scion and OpenAI's Pando.</li>
+   <li><strong>A Kubernetes replacement for agent fleets:</strong> deterministic scheduling over a signed S3 log and WireGuard mesh, built for 1M+ instant pods.</li>
+  </ul></li>
+</ul>
+<pre><code># CLI (SQLite durable sessions; set NANOCODE_NC=0 to skip the nc alias)
+curl -fsSL https://nanocode.xyz/install.sh | sh
+
+# Rust
+cargo add --git https://github.com/nanocodexyz/nanocode nanocode
+
+# TypeScript / WASM
+npm install https://github.com/nanocodexyz/nanocode-ts/releases/download/build-d414c7d/nanocode-ts-d414c7d.tgz</code></pre>

@@ -1,0 +1,122 @@
+<p>openpilot 1.0 is the most important openpilot release to date, and the culmination of a 10-year project to bring full end-to-end driving to openpilot. In 1.0, autospeed (previously called Experimental Mode) is no longer in beta, and is always enabled by default. This means openpilot can stop for red lights, slow down for curves, and pick appropriate scene-based speeds wherever you enable openpilot. This is made possible by a new modern training stack for openpilot models.</p>
+<p>The models are trained with a pre-training stage and a Reinforcement Learning post-training stage inside world model simulation, similar to frontier models. The model ships in full size to chestnut users, which we call Springbok, and a distilled version, Scarab, is shipped to run on-device.</p>
+<h2>The road to end-to-end driving</h2>
+<ol>
+ <li>2015 openpilot drives for the first time by detecting lane lines</li>
+ <li>2016 “Learning a Driving Simulator” paper outlining end-to-end training in a learned simulator</li>
+ <li>2021 End-to-end lateral planning goes into beta in openpilot 0.8.3</li>
+ <li>2022 End-to-end lateral planning goes into release in openpilot 0.8.15</li>
+ <li>End-to-end longitudinal goes into beta in openpilot 0.9.0</li>
+ <li>“A drive to Taco Bell”, demo of end-to-end lateral + longitudinal + navigation</li>
+ <li>2023 “commaVQ”, first release of learned driving simulator</li>
+ <li>2024 Policy trained in a learned world model simulator goes into beta testing</li>
+ <li>2025 “Learning to Drive from a World Model” CVPR paper demonstrating first success of on-policy training in a learned simulator</li>
+ <li>Driving model trained with world model supervision goes into release in openpilot 0.10</li>
+ <li>2026 Driving model trained in learned simulation goes into release in openpilot 0.11</li>
+ <li>Driving model trained with reinforcement learning goes into release in openpilot 0.11.2</li>
+ <li>End-to-end longitudinal planning goes into release in openpilot 1.0</li>
+</ol>
+<h2>New driving model</h2>
+<p>Two new models ship with openpilot 1.0: Springbok, a large model that runs on devices equipped with a chestnut, and Scarab, a small model that runs on-device. Both models are trained with a two-stage training process, with Scarab being additionally distilled from Springbok.</p>
+<p>The policies are pre-trained on labeled video from a pool of 2M driving segments (1min chunks), then fine-tuned with reinforcement learning (RL) in a shared world model. The world model itself is trained from data, using a pool of 10M driving segments.</p>
+<table>
+ <thead>
+  <tr>
+   <th>Phase</th>
+   <th>Model</th>
+   <th>Trainable parameters</th>
+   <th>Training segments seen</th>
+  </tr>
+ </thead>
+ <tbody>
+  <tr>
+   <td>Policy pre-training</td>
+   <td>Springbok</td>
+   <td>375M</td>
+   <td>2M</td>
+  </tr>
+  <tr>
+   <td>Policy pre-training</td>
+   <td>Scarab</td>
+   <td>27.9M</td>
+   <td>2M</td>
+  </tr>
+  <tr>
+   <td>RL post-training</td>
+   <td>Springbok</td>
+   <td>12.5M</td>
+   <td>100k</td>
+  </tr>
+  <tr>
+   <td>RL post-training</td>
+   <td>Scarab</td>
+   <td>6.4M</td>
+   <td>50k</td>
+  </tr>
+  <tr>
+   <td>World model</td>
+   <td>Shared</td>
+   <td>3.91B</td>
+   <td>10M</td>
+  </tr>
+ </tbody>
+</table>
+<h3>Pre-training evaluation</h3>
+<p>Both Springbok and Scarab are significantly better than the previously released models in open-loop pre-training. Pre-training metrics describe how well the model understands the driving scene, and predicts a good driving plan.</p>
+<h3>Post-training evaluation</h3>
+<p>Pre-training metrics generally correlate with closed-loop driving performance, but they are not sufficient to evaluate the driving model. We evaluate the models in closed-loop simulation, where the model’s actions affect the future state of the world.</p>
+<p>The post-training evaluation shows that both Springbok and Scarab have better closed-loop performance than the previously released models across a variety of driving scenarios.</p>
+<h2>Smart lead planner</h2>
+<p>We train our models to drive like humans. Humans show a wide range of behavior around other cars. To ensure consistent following distances in openpilot, we use a lead planner. To plan, we need to make guesses about the future. Until now, we used a radar-only heuristic: the longer a lead brakes, the longer we expect it will continue braking. This heuristic is wrong in a lot of cases, for example a lead braking for a red light that turned green is expected to stop braking, not brake longer. The driving scene contains a lot of cues the radar is blind to: brake lights, traffic lights, road geometry, other cars, etc. The model can read those cues and make better guesses. In 1.0, we fuse its predictions with radar measurements. This results in smoother behavior around leads.</p>
+<h2>Driving personalities</h2>
+<p>When we first introduced driving personalities in openpilot 0.9.3, the personalities only adjusted following distance and acceleration behind a lead car. With autospeed in 1.0, the driving model chooses the car’s speed from the road ahead. However, many drivers prefer to accelerate faster than the model’s average behavior, especially on open roads and highways.</p>
+<p>Now, driving personalities apply to open roads too, affecting both acceleration and cruising speed. The Relaxed personality uses the model’s default end-to-end behavior. Standard and Aggressive boost acceleration when the model isn’t planning to slow down, leaving braking, curves, stop signs, and red lights entirely to the model. As a result, openpilot maintains reasonable speeds on local roads while converging to the set speed on open highways.</p>
+<h2>Driver monitoring: sleep detection</h2>
+<p>Previous driver monitoring (DM) models mainly used head pose and eye closure to detect distraction, catching some—but not all—cases of sleeping. The Super Leicht 2 DM model is trained to explicitly detect sleep using labels generated by a vision-language model (VLM), similar to the phone detection labels introduced in 0.11.1.</p>
+<p>For a given video, multiple prompts corresponding to different evidence of sleeping are used, then the probabilities are processed to generate a single YES/NO label as the sleep ground truth. This allows the model to learn a more holistic representation of sleep from cues such as eye state and body posture.</p>
+<h3>Always-on sleep warning</h3>
+<p>We added an always-on sleep warning that is active even when openpilot is not engaged. After 10 seconds of sleep state confirmed with driver inactivity, a transient orange “Sleep Detected” alert is shown with an audible warning, followed by a 1-minute cooldown period before the next alert can be shown. Unlike regular DM alerts, which call for immediate action, this sleep warning is intended to act as a gentle reminder.</p>
+<h2>comma four UI</h2>
+<p>The comma four UI got a refresh in 1.0. When you enter the car, your comma wakes up to greet you. On the road now, the driving view is separated from the driver stack for greater clarity. At a glance, the driver monitoring, lead car and driving personality info, and the openpilot status are clearer and more unified than before. When you’re engaged, the wheel goes green.</p>
+<ul>
+ <li><strong>Night mode</strong>: the screen dims further in the dark, so the device blends in better at night.</li>
+ <li><strong>Initial max speed</strong>: choose the max speed openpilot starts at when you engage.</li>
+ <li><strong>Driver camera preview</strong>: now matches the driving view and plays the alerts you’d get as your awareness drops, so you can try out driver monitoring while parked.</li>
+ <li><strong>Cleaner alerts</strong>: offroad alerts are now easy-to-read cards.</li>
+</ul>
+<h2>panda safety</h2>
+<p>panda is the microcontroller between comma four and the car. It runs the safety code that decides which CAN messages openpilot is allowed to send. In this release, panda continuously checks its own hardware while driving and computes every safety decision twice.</p>
+<p>At boot and at 8 Hz while driving, panda tests its CPU, FPU, RAM, and flash, including a March C- RAM test at startup and a CRC over the signed firmware image. Hardware configurations like the relay pin, CAN controller, interrupts, and memory protection are read back to verify they have not changed. A second ADC checks the harness voltage, timers and DMA are checked at runtime, and the external crystal is measured against the internal 32 kHz oscillator.</p>
+<p>To protect against silent computation or memory errors, every safety decision is now computed twice. All safety state and configuration in opendbc live in a single 560 B struct, kept as two copies A and B. Every received, sent, and forwarded CAN message runs through the safety code on both copies, the decisions are compared, and the full copies are compared at 1 Hz.</p>
+<p>Both copies sit inside a 2 KB MPU-protected region so code outside the safety hooks cannot write to them. In 0.11.2, the safety code used 23.4 KB of RAM because message tables for every car port were copied to RAM at boot even though only one car is active. Packing the message structs, moving changing state out of the tables, and keeping the static tables in flash brought this down to 560 B per copy.</p>
+<h2>AGNOS 20</h2>
+<p>AGNOS 20 is a big cleanup of the operating system on comma four and comma 3X. We removed unused packages, and most of the boot-time setup services have been replaced by a single boot script.</p>
+<ul>
+ <li><strong>3x faster boot</strong>: we improved boot time by cutting out unnecessary work and optimizing every stage of boot: XBL, ABL, kernel, and userspace.</li>
+ <li><strong>Half the size</strong>: the system image is 2.1 GB, down from 4.7 GB, and its compressed download is 480 MB, down from 1 GB. This means it’s faster to download updates and reflash your device.</li>
+ <li><strong>Blacker blacks on comma four</strong>: we retuned the display so true blacks are fully off pixels instead of a faint red glow.</li>
+ <li><strong>Background service isolation</strong>: everything except openpilot, the display, and ADB/SSH sessions runs in a group limited to two CPU cores and 512 MB of memory, so runaway background services can no longer starve openpilot.</li>
+</ul>
+<h2>Cars</h2>
+<h3>Bug fixes</h3>
+<ul>
+ <li>Ford: show an “Electronic Stability Control Active” alert when ABS activates, since the car briefly drops lane assist</li>
+ <li>Rivian: detect temporary EPS faults</li>
+ <li>Toyota and other stock longitudinal cars: fix “Communication Issue Between Processes” disengagements on radar faults</li>
+ <li>Fix false “Excessive Actuation” lockouts after hard launches and from loose mounts</li>
+ <li>Fix slow CAN messages timing out early thanks to sebxt!</li>
+ <li>Reset calibration as soon as the device is moved to a different car</li>
+</ul>
+<h3>Enhancements</h3>
+<ul>
+ <li>Tesla: fingerprint new Model 3 and Model Y EPS firmware so these cars don’t fall back to dashcam mode after recent software updates thanks to keenin, AmyJeanes, and sparc5!</li>
+ <li>Toyota: Sienna 2024-26 now listed as supported thanks to djcarlin!</li>
+</ul>
+<h2>Join the community</h2>
+<p>openpilot is built by comma together with the openpilot community. Get involved in the community to push the driving experience forward.</p>
+<ul>
+ <li>Join the community Discord</li>
+ <li>Post your driving feedback in #driving-feedback on Discord</li>
+ <li>Get started with openpilot development</li>
+</ul>
+<p>Want to build the next release with us? We’re hiring.</p>

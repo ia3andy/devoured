@@ -1,0 +1,170 @@
+<h1>Decisions API v1: Decisions and Extractions, one endpoint</h1>
+<p>The Decisions API is now v1, and it unifies Decisions and Extractions into a single endpoint. One request to <code>POST /api/v1/decisions</code> can judge a document (“is this an invoice?”, “which payment terms apply?”) and extract typed values from it (“what is the invoice number?”, “what is the total?”) in one generation, under one schema, and on one bill.</p>
+<p>When we launched Decisions and Extractions in alpha, we shipped them as two separate endpoints with two different shapes: <code>questions</code> for judgments and <code>fields</code> for values. Teams building on System One models immediately hit the same friction: real pipelines almost always need both. A support queue classifies a ticket and pulls the order ID. An accounts-payable flow verifies a document is an invoice and reads the total. That meant two endpoints, two request schemas, two round-trips, and two bills for the same document.</p>
+<p>v1 collapses them because both jobs are the same primitive: typed questions over <code>state</code>. Read the guide, or run the first mixed request below.</p>
+<h2>One shape: a keyed <code>questions</code> map</h2>
+<p>Every request carries a <code>model</code>, the document as <code>state</code>, and a keyed <code>questions</code> map. You pick each key, and its answer comes back under that same key. Every question, whether it asks for a probability or a number, uses the same three fields:</p>
+<ul>
+ <li><code>type</code> says what kind of answer you want, from a calibrated probability to an ISO date.</li>
+ <li><code>instructions</code> says what you are asking, in plain language.</li>
+ <li><code>criteria</code> configures the rest: the options of a <code>choice</code>, the levels of a <code>score</code>, the <code>decimals</code> and <code>unit</code> of a number, or the <code>min</code> and <code>max</code> of an estimate.</li>
+</ul>
+<p>A judgment question and an extraction question sit side by side in the same map:</p>
+<pre><code>\{
+  "questions": \{
+    "is_invoice": \{ "type": "noul", "instructions": "This document is an invoice." },
+    "total": \{ "type": "extract_number", "criteria": \{ "decimals": 2, "unit": "USD" } }
+  }
+}</code></pre>
+<p>That single shape covers sixteen question types across two families (<code>predicate</code> is another name for <code>noul</code>, and its answers come back as <code>type: "noul"</code>):</p>
+<table>
+ <thead>
+  <tr>
+   <th>Family</th>
+   <th>Types</th>
+   <th>What you get</th>
+  </tr>
+ </thead>
+ <tbody>
+  <tr>
+   <td>Judgment (closed answer space)</td>
+   <td><code>noul</code>, <code>predicate</code>, <code>choice</code>, <code>score</code>, <code>box</code></td>
+   <td>A calibrated probability, a winning option with per-option probabilities, an expected score with per-level probabilities, or an image bounding box (<code>top</code>, <code>bottom</code>, <code>left</code>, <code>right</code>)</td>
+  </tr>
+  <tr>
+   <td>Scalar values</td>
+   <td><code>extract_text</code>, <code>extract_number</code>, <code>extract_date</code>, <code>extract_time</code>, <code>extract_datetime</code>, <code>extract_duration</code></td>
+   <td>A typed value plus, depending on type and provider, its <code>span</code> in <code>state</code>, <code>p_null</code> (probability the document has nothing for it), and <code>confidence</code></td>
+  </tr>
+  <tr>
+   <td>Lists</td>
+   <td><code>multi_extract_text</code>, <code>multi_extract_number</code>, <code>multi_extract_date</code></td>
+   <td>A typed array of values with per-item <code>spans</code> and <code>confidences</code> where supported</td>
+  </tr>
+  <tr>
+   <td>Distributions</td>
+   <td><code>extract_estimate</code>, <code>extract_forecast</code></td>
+   <td>A probability distribution (<code>mean</code>, <code>median</code>, <code>p10</code>, <code>p90</code>) for implied or future quantities</td>
+  </tr>
+ </tbody>
+</table>
+<p>Judgment questions let you write the answer space up front: <code>noul</code>, <code>predicate</code>, and <code>choice</code> never return an option you did not define, and <code>score</code> returns an expected value over your ordered levels so you can threshold it cleanly. Value questions pull open content straight out of the document and attach evidence (<code>span</code>, <code>p_null</code>, <code>confidence</code>). Most production pipelines need both, and now one request carries both.</p>
+<h2>1: Judge an invoice and read it, in one call</h2>
+<p>Invoice INV-4417 from Larkspur Studio, issued 2026-10-14, payment terms net 45. Bill to: Harbor &amp; Pine LLC. Contacts: Dana Ruiz (dana@harborpine.example), Priya Shah. Line items: brand audit 2,400.00; icon set 1,150.00; rush fee 300.00. Total due $3,850.00. Late payments accrue 1.5% per month.</p>
+<p>Previously, judging this invoice and pulling its fields took two separate calls to two different endpoints. Now all seven questions (three judgments and four extractions) go in one request to Liquid D1.2:</p>
+<pre><code>curl https://openrouter.ai/api/v1/decisions \
+  -H "Authorization: Bearer $OPENROUTER_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '\{
+    "model": "liquid/d1.2",
+    "state": "Invoice INV-4417 from Larkspur Studio, issued 2026-10-14, payment terms net 45. Bill to: Harbor &amp; Pine LLC. Contacts: Dana Ruiz (dana@harborpine.example), Priya Shah. Line items: brand audit 2,400.00; icon set 1,150.00; rush fee 300.00. Total due $3,850.00. Late payments accrue 1.5% per month.",
+    "questions": \{
+      "is_invoice": \{ "type": "noul", "instructions": "This document is an invoice." },
+      "terms": \{
+        "type": "choice",
+        "instructions": "What are the payment terms?",
+        "criteria": \{ "net 15": null, "net 30": null, "net 45": null, "net 60": null, "due on receipt": null }
+      },
+      "has_late_fee": \{ "type": "noul", "instructions": "The invoice states a penalty for late payment." },
+      "invoice_number": \{ "type": "extract_text" },
+      "total": \{ "type": "extract_number", "criteria": \{ "decimals": 2, "unit": "USD" } },
+      "contacts": \{ "type": "multi_extract_text", "instructions": "People named as contacts" },
+      "po_number": \{ "type": "extract_text", "instructions": "Purchase order number, if any" }
+    }
+  }'</code></pre>
+<h2>2: Route a support ticket and pull the details</h2>
+<p>Triage is the mixed-request pattern we heard about most: decide where a message goes, and pull out what the next step needs in the same pass. Notice how <code>criteria</code> adapts to each question type: on <code>intent</code> it maps options to descriptions; on <code>frustration</code> it defines an ordered scale; on <code>amount</code> it sets numeric precision and currency.</p>
+<pre><code>curl https://openrouter.ai/api/v1/decisions \
+  -H "Authorization: Bearer $OPENROUTER_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '\{
+    "model": "liquid/d1.2",
+    "state": "Hi, I was charged twice for order #A-77120 on Dec 3, $129.00 each time. I only placed one order. Please refund the duplicate charge to my Visa ending 4421. This is the second time I am writing about this. — Maya Chen",
+    "questions": \{
+      "intent": \{
+        "type": "choice",
+        "instructions": "What does the customer want?",
+        "criteria": \{
+          "refund": "Wants money back or disputes a charge",
+          "cancellation": "Wants to end a subscription",
+          "shipping": "Asks where an order is",
+          "other": "Anything else"
+        }
+      },
+      "escalate": \{ "type": "noul", "instructions": "The customer has already contacted support about this issue before." },
+      "frustration": \{ "type": "score", "instructions": "How frustrated is the customer?", "criteria": ["calm", "mildly annoyed", "frustrated", "angry"] },
+      "order_id": \{ "type": "extract_text", "instructions": "The order number" },
+      "amount": \{ "type": "extract_number", "instructions": "The amount of one charge", "criteria": \{ "decimals": 2, "unit": "USD" } },
+      "customer": \{ "type": "extract_text", "instructions": "The customer name" }
+    }
+  }'</code></pre>
+<h2>3: One shape across 50+ models, with fail-fast capability checks</h2>
+<p>Not every System One model serves all sixteen question types, and a mixed request runs atomically: it succeeds or fails as a whole. When you send a question type an endpoint does not support, OpenRouter rejects it with a <code>400</code> before anything reaches the provider, and before anything is billed.</p>
+<h2>Which models answer what</h2>
+<p>Every model on <code>POST /api/v1/decisions</code> takes the same request shape; what differs is which question types it serves.</p>
+<table>
+ <thead>
+  <tr>
+   <th>Model</th>
+   <th>Judgments</th>
+   <th>Values</th>
+   <th>Notes</th>
+  </tr>
+ </thead>
+ <tbody>
+  <tr>
+   <td>Liquid D1.2</td>
+   <td><code>noul</code>, <code>predicate</code>, <code>choice</code>, <code>score</code></td>
+   <td><code>extract_text</code>, <code>extract_number</code>, <code>extract_date</code>, <code>extract_estimate</code>, <code>multi_extract_text</code></td>
+   <td>Mixed requests on text; rejects <code>reference_date</code></td>
+  </tr>
+  <tr>
+   <td>Perplexity Decider v1.3 and Decider Flash v1.3</td>
+   <td><code>noul</code>, <code>predicate</code>, <code>choice</code>, <code>score</code></td>
+   <td><code>extract_text</code>, <code>multi_extract_text</code></td>
+   <td>Free; text only</td>
+  </tr>
+  <tr>
+   <td>Ant Digital LingDT Decision Fast</td>
+   <td><code>noul</code>, <code>predicate</code>, <code>choice</code>, <code>score</code></td>
+   <td><code>extract_text</code></td>
+   <td>Free</td>
+  </tr>
+  <tr>
+   <td>Clairic</td>
+   <td>None</td>
+   <td>Every value type, on text and images</td>
+   <td>Value-only</td>
+  </tr>
+  <tr>
+   <td>Jev and other judgment-only Decisions models</td>
+   <td>Judgment types (<code>box</code> on Jev)</td>
+   <td>None</td>
+   <td>Judgment-only</td>
+  </tr>
+ </tbody>
+</table>
+<h2>Moving from the alpha routes</h2>
+<ul>
+ <li><strong>From <code>/api/alpha/decisions</code>:</strong> change the URL to <code>/api/v1/decisions</code>. Every alpha body is valid unchanged, and the answers are identical.</li>
+ <li><strong>From <code>/api/alpha/extractions</code>:</strong> rename <code>fields</code> to <code>questions</code>, prefix each type with <code>extract_</code> (or <code>multi_extract_text</code> / <code>multi_extract_number</code> / <code>multi_extract_date</code> for <code>list</code>, dropping <code>items</code>), and move type-specific settings into <code>criteria</code>.</li>
+</ul>
+<h2>Getting started</h2>
+<ol>
+ <li>Get an API key.</li>
+ <li>Pick a model from <code>GET /api/v1/models?output_modalities=decisions</code> (judgments) or <code>GET /api/v1/models?endpoints=/api/alpha/extractions</code> (values); for mixed requests, start with <code>liquid/d1.2</code>.</li>
+ <li>Send <code>POST https://openrouter.ai/api/v1/decisions</code> with your document in <code>state</code> and your questions in a keyed <code>questions</code> map.</li>
+</ol>
+<h2>Frequently asked questions</h2>
+<h3>What happens to /api/alpha/decisions and /api/alpha/extractions?</h3>
+<p>Every /api/alpha/decisions body is valid on /api/v1/decisions unchanged: just change the URL. An Extractions request moves over by renaming fields to questions, prefixing each field type with extract_ (a list becomes multi_extract_text, multi_extract_number or multi_extract_date), keeping type and instructions where they are, and moving the field's other keys into criteria.</p>
+<h3>Which models answer both kinds of question in one request?</h3>
+<p>A mixed request needs one endpoint that serves both families. Liquid D1.2 serves judgments plus text, number, date, estimate and text-list values; Perplexity Decider v1.3, Perplexity Decider Flash v1.3 and Ant Digital LingDT Decision Fast serve judgments plus text values.</p>
+<h3>What if I send a question the model cannot answer?</h3>
+<p>The whole request fails with a 400 before anything is sent upstream, and is not billed. The message identifies the question and lists every type the endpoint takes.</p>
+<h3>Is a mixed request billed twice?</h3>
+<p>No. It is one generation: one quota slot, one bill with the usage of both kinds summed, and one merged answer set. It succeeds or fails as a whole.</p>
+<h3>How are spans counted?</h3>
+<p>In Unicode code points, [start, end) into state.</p>
+<h3>Can value questions read images and PDFs?</h3>
+<p>On models that read them, through assets. Judgment questions read PNG and JPEG on multimodal Decisions models. A request whose questions are all value questions and that sends files in assets can omit state.</p>
