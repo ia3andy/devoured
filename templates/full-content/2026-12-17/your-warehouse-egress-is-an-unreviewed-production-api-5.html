@@ -1,0 +1,82 @@
+<h1>Your warehouse egress is an unreviewed production API</h1>
+<h3>You governed ingress. Now close the warehouse backdoor.</h3>
+<p>Two years ago I wrote about when to use the data platform for operational processes and when to avoid it. Back then, operationalizing analytical data usually meant syncing a daily customer segment into a CRM or a marketing list.</p>
+<p>Today that return path looks very different. Data teams wire Reverse ETL jobs, Pub/Sub pushes and warehouse-to-bucket exports straight out of curated marts. Those exports now feed live pricing services, order routing engines and AI agents. Yet while we spent years hardening data ingress with schema contracts, CI checks and lineage, almost none of that discipline followed the data back out.</p>
+<p><strong>The quietest security hole I see in modern data platforms sits on the way out of the warehouse, not the way in.</strong></p>
+<h2>How curated marts break sensitivity boundaries</h2>
+<p>To understand why operational egress fails so quietly, look at what a curated warehouse mart is built to do. A table like <code>mart_customer_360</code> exists specifically to join upstream data products that live at very different sensitivity levels.</p>
+<p>Finance and risk fields like <code>credit_flag</code> (<em>RESTRICTED</em>) end up next to commercial fields like <code>unit_margin</code> (<em>CONFIDENTIAL</em>). Right beside them sit tokenized keys like <code>customer_token</code> (<em>INTERNAL</em>), order attributes like <code>ltv_bucket</code> (<em>INTERNAL</em>) and general market attributes like <code>region</code> (<em>PUBLIC</em>). For analysts querying inside a governed warehouse with role-based access, joining those domains is the whole point of a data platform.</p>
+<p>The problem starts the moment someone points an ad-hoc Reverse ETL sync or export query at that mart.</p>
+<p>The receiving service often sits at a third sensitivity tier, such as an <em>INTERNAL</em> pricing engine, an external SaaS tool or an AI agent. That target system was never cleared for the <em>CONFIDENTIAL</em> or <em>RESTRICTED</em> upstream data products blended into the mart. One careless <code>SELECT *</code>, a hasty field mapping or a newly added column quietly activates sensitive source fields across a trust boundary the upstream data owners never approved.</p>
+<p><strong>NOTE:</strong> Role-based permissions and column masking protect interactive analysts inside the warehouse. They rarely stop a privileged export service account from pulling blended rows straight out of a curated mart into an incompatible operational app.</p>
+<h2>The blast-radius inversion nobody sees in PR review</h2>
+<p>Security is only half the problem. The other half is an uncomfortable inversion of how we think about data blast radius.</p>
+<p>In an earlier post on being trapped in the downstream rescue mission, I wrote about the classic ingress failure. An upstream application engineer renames a field, every app unit test stays green and Monday morning the revenue dashboard breaks.</p>
+<p>Uncontracted operational egress flips that failure mode upside down.</p>
+<p>We spent years telling analytics engineers that a dbt refactor is safe as long as warehouse tests pass and BI dashboards hold up. Most data catalogs reinforce that habit because their lineage graph ends at the BI layer.</p>
+<p>Now picture an analytics engineer cleaning up <code>mart_customer_360</code>. They rename <code>ltv_bucket</code> to <code>value_band</code>, update the BI semantic layer and check downstream impact. Every dbt test passes. Every executive dashboard stays green. The Pull Request merges.</p>
+<p>Downstream, an untracked export keeps running on schedule. A pricing service reads a missing tier and applies the wrong discount. A routing engine drops live orders into a fallback queue or an AI agent acts on empty customer context. An engineer with zero production on-call ownership just corrupted live customer state while every warehouse check stayed green.</p>
+<blockquote>
+ <p><strong>A broken BI dashboard ruins a Monday morning meeting. Broken operational egress corrupts live customer state.</strong></p>
+</blockquote>
+<h2>Four rules for governing operational egress like ingress</h2>
+<p>Once a live service or AI agent consumes a warehouse table, that table stops being an internal analytics artifact. You do not need to stop building wide marts for BI and you do not need to ban Reverse ETL. You just need a real contract boundary between the wide mart and the operational consumer:</p>
+<ul>
+ <li><strong>Declare an explicit column projection:</strong> Never wire a Reverse ETL job, Pub/Sub push or bucket export directly to a wide mart with <code>SELECT *</code>. Require every operational sink to bind to a narrow, explicit column list (<code>customer_token</code>, <code>ltv_bucket</code>, <code>region</code>). New columns added for analysts will never leak out by accident.</li>
+ <li><strong>Enforce a target sensitivity limit at build time:</strong> Propagate sensitivity tiers from upstream data products onto mart columns and require every operational sink to declare the maximum tier it is cleared to hold. Derived columns must inherit the highest sensitivity tier of their upstream inputs unless they pass an explicit, reviewed aggregation or declassification boundary. If a projection pulls a <code>CONFIDENTIAL</code> or <code>RESTRICTED</code> column into an <code>INTERNAL</code> target, fail CI before deployment.</li>
+ <li><strong>Register operational consumers in the same lineage graph as BI:</strong> Outbound exports cannot stay hidden inside third-party sync UIs or ad-hoc cron scripts. When <code>pricing_service</code> and <code>routing_engine</code> live in the same lineage graph as Looker or Sigma dashboards, dbt PR impact checks flag operational breakage before merge.</li>
+ <li><strong>Pin egress to a versioned contract surface:</strong> Keep internal BI columns free to evolve while locking the operational contract behind explicit ownership, deprecation windows and on-call routing.</li>
+</ul>
+<p>In practice, that boundary does not need a bespoke syntax. It splits cleanly across two open standards that CI can validate together on every pull request: an <strong>Open Data Contract Standard (ODCS)</strong> contract for the projected schema and column classifications, and an <strong>Open Data Product Standard (ODPS)</strong> output port declaring the operational consumer and its maximum allowed sensitivity.</p>
+<pre><code># 1. Data Contract (ODCS v3.2.0): projected columns and column sensitivity
+apiVersion: v3.2.0
+kind: DataContract
+id: urn:datacontract:customer-pricing-egress
+version: 1.0.0
+status: active
+schema:
+  - name: mart_customer_360_pricing_view
+    physicalType: view
+    properties:
+      - name: customer_token   # Pseudonymized customer key
+        logicalType: string
+        primaryKey: true
+        required: true
+        classification: internal
+      - name: ltv_bucket
+        logicalType: string
+        required: true
+        classification: internal
+      - name: region
+        logicalType: string
+        required: true
+        classification: public</code></pre>
+<pre><code># 2. Data Product Output Port (ODPS v1.1.0): consumer binding and sensitivity cap
+apiVersion: v1.1.0
+kind: DataProduct
+id: urn:dataproduct:customer-insights
+status: active
+outputPorts:
+  - id: pricing-egress
+    name: pricing_egress
+    type: pubsub
+    address: projects/prod/topics/customer-pricing-egress
+    contractId: urn:datacontract:customer-pricing-egress
+    customProperties:
+      - property: targetConsumer
+        value: pricing_service
+      - property: maxSensitivity
+        value: internal</code></pre>
+<p>Splitting those two responsibilities is what makes CI enforcement clean. The ODCS contract defines which columns leave the warehouse and what sensitivity classification each column carries. The ODPS output port binds that contract to <code>pricing_service</code> and stipulates its machine-readable sensitivity cap <code>maxSensitivity: internal</code>.</p>
+<p>On every pull request, CI verifies that every projected column (and every upstream field it derives from) stays at or below <code>maxSensitivity</code>. Adding <code>unit_margin</code> <em>CONFIDENTIAL</em> or <code>credit_flag</code> <em>RESTRICTED</em> fails the build immediately. And because the contract pins only those explicit schema properties on a dedicated narrow view, analytics engineers can still refactor unprojected BI columns in <code>mart_customer_360</code> freely. The moment a PR touches a contracted column like <code>ltv_bucket</code>, CI blocks the merge until it goes through a versioned contract update or deprecation window.</p>
+<h2>What this changed in how I build</h2>
+<p>While building Supercargo, I initially treated data contracts mostly as an ingress problem. The focus was catching breaking changes inside application repositories before bad data ever reached BigQuery.</p>
+<p>Once teams started asking how to safely push curated data back out to Pub/Sub topics, object storage and operational AI workflows, that blind spot became hard to ignore. One-way governance leaves half the loop wide open. Applying the same declarative contract checks, sensitivity limits and lineage registration to operational egress closed the gap without forcing analytics teams to give up wide marts for BI.</p>
+<p>Bi-directional egress is just one of many boundary challenges Supercargo solves for data platforms in the era of agentic coding, alongside shift-left schema contracts, automated impact analysis and guardrails for AI coding agents working across application and warehouse repos.</p>
+<p>Right now I am looking for a small group of early design partners, primarily Nordic teams running on Google Cloud, to beta-test Supercargo on real workloads. If this hits close to home and you want to try it out, you can apply for early access or simply reply to this post or send me a DM.</p>
+<blockquote>
+ <p><em>The rule of thumb is simple. If a live app reads a warehouse table, govern its column projection, sensitivity cap and outbound lineage like ingress. Otherwise, stop pretending your analytics layer is not shipping unreviewed production APIs.</em></p>
+</blockquote>
+<p>How are you governing Reverse ETL and operational exports on your data platform today?</p>
+<p>Have you ever had a green dbt refactor quietly break a live operational service or AI agent?</p>
+<p>I would love to hear what guardrails actually worked in your stack.</p>
