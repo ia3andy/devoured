@@ -1,0 +1,111 @@
+<h1>Trust verdicts not vibes: Evals for agentic data systems</h1>
+<p>In the first part of this series, we covered the basics of the data brain, an agent that lets anyone at incident.io ask a data question in plain English and get an answer that we as a Data team can stand behind. Over 70% of the company now uses it every week. That's great news for our team, and for the wider business, but it also raises the stakes. The more people rely on it, the more we need to know two things: that the numbers are right, and that people are having a good experience getting them.</p>
+<p>This post is about how we measure both, and how those measurements feed back into the system so it gets better week on week, in as automated a way as possible.</p>
+<h2>How the data brain answers a question</h2>
+<p>A quick recap, with a few things that have changed since the previous post.</p>
+<p>The core workflow is still someone asking Claude a question in Cowork, their coding agent of choice, or via Kiln (our internal app platform). A <code>query</code> skill tells Claude how to answer it, and the main job of that skill is to load context as efficiently as possible. The context comes in layers, and depending on the ask, the agent works down them in order.</p>
+<p>All of the above are just instructions to the agent, and as anyone who’s worked with these kinds of systems knows, agents are prone to sometimes treating instructions more like suggestions. To try and control this as much as possible, everything the agent runs goes through one MCP tool, and that tool does the parts that have to be right:</p>
+<ul>
+ <li>It rejects anything that isn't a single <code>SELECT</code> and anything outside an allow-list of datasets, using a dry run (cached for a while once a piece of SQL has passed), and BigQuery itself refuses any query that would scan silly volumes of data.</li>
+ <li>Every call must declare which themes and examples it read, using interlock tokens copied from those files, or explicitly say none applied. A call that lacks the above will still be able to run, but it's explicitly flagged and this lets us measure guidance adherence later on.</li>
+</ul>
+<p>Every call is logged with the SQL, the outcome, the tables BigQuery records it as having actually touched, and the guidance it says it read.</p>
+<h2>So why do we need evals?</h2>
+<p>Before we had evals, we could already measure two things from the query logs direclty:</p>
+<ul>
+ <li><strong>Execution health:</strong> did the query run, error, or come back empty?</li>
+ <li><strong>Guidance adherence:</strong> did the agent read the themes and examples we'd expect?</li>
+</ul>
+<p>While both are useful in their own way, neither tells you whether the answer the agent provides is actually right. In fact, the failure mode that worried me the most wasn’t that the query would error, it was the possibility that the agent would return to a non-technical stakeholder some plausible looking SQL that runs, returns rows, but ultimately measures the wrong thing.</p>
+<p>A real example: ask for "our New Business win rate last quarter", and there are three reasonable-looking ways to decide which deals count as qualified:</p>
+<ul>
+ <li>Our governed definition (deals that have entered a specific stage that we count as “qualified”</li>
+ <li>A looser flag that anchors on an earlier stage than the one in our governed definition</li>
+ <li>Every closed deal. regardless of what stage it made it to before closing</li>
+</ul>
+<p>All three queries run cleanly and return a tidy number, but span a range of values — the highest and lowest are <strong>2.5× apart</strong>. Ask any Data team member and they’d know exactly which one is “correct”, and this was something we wanted to build into our system.</p>
+<p>Once we had a harness, we could put a number on how common this is. Of 214 trials that failed against a known-good answer, only 12 errored or never ran a query. <strong>The other 202, 94% of them, ran cleanly and returned rows.</strong> Our monitoring would have marked every one of them healthy. Eek!</p>
+<h3>What an eval is</h3>
+<p>An eval is like a unit test for an AI system, with one key difference: the thing you're testing doesn't give the same answer twice. <code>add(2, 2)</code> returns 4 every time so you can assert it, but if ask the data brain the same question twice you might get different SQL, and sometimes a different answer. So instead of asserting an exact output, you <strong>grade</strong> each attempt against a known-good expectation, and you run each case more than once.</p>
+<p>We’ve now set up both online and offline evals in our harness. Offline evals prove things. Online evals find things. The interesting part is wiring them together, which is what the rest of this post is about!</p>
+<h3>The flywheel</h3>
+<p>Before jumping into the details, it's worth framing the whole setup as a self-improving loop. Each turn makes the next problem easier to find and cheaper to fix, so any improvements compound.</p>
+<p>In practice, the loop in question looks like:</p>
+<ul>
+ <li><strong>Detect:</strong> offline sweeps find where known questions fail, and online grading and a weekly diagnosis find where people are actually struggling</li>
+ <li><strong>Diagnose:</strong> work out <em>why</em>, and cleanly label it with the kind of fix that’s needed</li>
+ <li><strong>Fix/Improve:</strong> write the guidance change, plus an eval case that fails without it. We then test main against the branch, on the target case.</li>
+</ul>
+<h2>Detect</h2>
+<p>There are two ways in: offline evals on questions we chose, and online grading of what people actually did.</p>
+<h3>Offline evals</h3>
+<h4>Building the dataset of cases</h4>
+<p>A single evals case is effectively a YAML file in our dbt repo: a question, plus what a good answer looks like (example below).</p>
+<pre><code>id: nb-close-rate-commercial-q1-2026
+question:
+  What was the New Business close rate for the Commercial team
+  on deals closed in Q1 2026?
+question_type: unambiguous
+difficulty: easy
+gold_sql: |
+  SELECT COUNTIF(stage = 'Closed Won') AS won, COUNT(*) AS closed, ...
+  FROM dim_opportunities
+  WHERE ...
+themes_expected: [opportunities]
+notes: people may choose to use close rate and win rate interchangeably in practice, 
+this one is specifically referring to close rate as that is what is encouraged internally</code></pre>
+<p>The question_type determines how a case is graded. <strong>Unambiguous</strong> cases have one right answer, written as gold SQL and an expected result set. <strong>Ambiguous</strong> cases have multiple defensible answers, so they carry a rubric of must have/must avoid points, and an LLM judges them. <strong>Unanswerable</strong> cases ask for something that the agent shouldn’t be able to answer, so tries to catch it out if it tries to confidently state something indefensible as true.</p>
+<p>💡 Having a qualitative field like the notes field in the case files ended up being more useful than I expected: it records which definition the gold follows, so when a case starts failing six weeks later, whoever picks it up knows what was being asserted in the first place.</p>
+<h4>The best cases come from real questions</h4>
+<p>Our first cases were ones we sourced from Slack, user research, and existing dashboards, and they mostly tested what we already knew the agent could do. Once we had some usage data, we were able to sample production queries to understand what people were actually asking.</p>
+<p>We sampled production queries across three groups: successes, clusters of errors, and questions people kept asking week after week. We wrote gold SQL for each by porting it from our vetted examples. We're at ~100 now, of which ~80% of them multi-table, and most of the new ones came from teams building new themes writing their cases alongside their guidance.</p>
+<h4>How a run works</h4>
+<p>A run looks something like:</p>
+<ol>
+ <li><strong>Fetching</strong> the guidance at any git ref, including a local branch.</li>
+ <li><strong>Rebuilding</strong> the agent loop with the same system prompt and guidance as production, and running it against the real warehouse.</li>
+ <li><strong>Grading</strong> each attempt, sending it to one of three graders depending on the question type.</li>
+ <li><strong>Publishing</strong> every trial to BigQuery, where it can be further modelled.</li>
+</ol>
+<p>Every attempt produces a comprehensive trace: the SQL, the rows, the answer, the guidance it says it read, the tables BigQuery says it actually touched, the cost, and the turn-by-turn trace. This ensures that when a case fails, you can see exactly what guidance it read and where it went off the rails.</p>
+<h4>Grading the three kinds of case</h4>
+<p><strong>Unambiguous cases</strong> are graded by plain Python, with no LLM involved. The gold SQL is re-run at grading time so both sides see the same data, and the two result sets are compared row by row. Column names don't have to match, and extra columns are fine. A failing trial gets a label for the first check it missed (no query, no rows, wrong tables, missing columns, wrong row count, wrong values), so we have a stricter failure classification for <em>how</em> it went wrong, not just that it did.</p>
+<p><strong>Ambiguous cases</strong> go to an LLM judge with a rubric of must-haves and must-avoids. For "which customers look most at risk?", a must-have might be "restricts to real paying customers". The judge reports on each criterion and code decides pass or fail. Because the judge is a model too, we check it against human labels, and don't trust the ambiguous pass rate below about 90% agreement.</p>
+<p><strong>Unanswerable cases</strong> go to a simple grader that checks the agent declined rather than producing a number. It has caught a few made-up answers so far, and while that may not seem like a significant amount, a fabricated figure presented as fact is the worst thing this system can do to a non-technical user, so we keep these cases in.</p>
+<h3>Online evals: grading every real session</h3>
+<p>The other side of the coin is trying to grade live production usage. We have a dbt model, <code>fct_data_brain_session_grades</code>, that labels each closed session with a BigQuery AI function. The grader sees the agent's paraphrase of each question, its reason for each query, the outcome and the SQL. Two rubrics run on every session:</p>
+<ul>
+ <li><strong>Intent:</strong> what the person was doing (analysis, building something reusable, exploring what data exists, debugging a number), which theme the main question belongs to, and a short label for the kind of question.</li>
+ <li><strong>Outcome:</strong> how it went, plus any frustration signals.</li>
+</ul>
+<p>Outcomes run from <strong>magic</strong> (several questions that build on each other, no failures) through smooth and recovered to <strong>struggled</strong> and <strong>abandoned</strong>, and each session also gets frustration signals like <code>retry_same_error</code> or <code>schema_hunting</code>.</p>
+<h4>Guidance notes: Building shared memory</h4>
+<p>The query log has the same blind spot as our monitoring, e.g. a query that runs and returns the wrong number, or when a person says "no, exclude sandbox orgs" and the agent fixes it. These would only persist within each end user’s session, but we had no way to learn from these individual corrections.</p>
+<p>So the data brain now has a tool for writing things down. <code>data_guidance_note</code> records a short note against a theme when the person corrects it, it fixes its own query, or the guidance turns out to be missing or wrong.</p>
+<h2>Diagnose and Fix</h2>
+<h3>Identifying improvements</h3>
+<p>In this part of the loop, for offline evals, we run a sweep to produce a scorecard of failing and flaky cases. An LLM reads the traces, labels why each answer was wrong, checks the warehouse and drafts a fix. A person makes or checks the change, code A/B tests it, and a person chooses to merge it. Nothing merges guidance on its own, because (for now) we wanted to know about every change that goes into the corpus.</p>
+<p>For online evals, most of the diagnosis is automated via a a scheduled run that reads recent real usage from the query logs and the guidance notes. An LLM sorts each finding into the root-cause buckets below, drafts the exact change, posts to Slack and files a Linear ticket. If the fix is a small edit to a file that already exists, it also opens a draft PR, after running the SQL behind the finding to check the claim.</p>
+<h3>Every failure gets a root cause</h3>
+<p>The investigator puts each cluster of failures into one of four buckets. Each bucket maps to a different fix:</p>
+<ul>
+ <li><strong>context_gap:</strong> Add a rule to a theme, a worked example, or a dbt metric.</li>
+ <li><strong>model_variance:</strong> Move the rule somewhere it can't be skipped.</li>
+ <li><strong>stale_guidance:</strong> Correct the text. Before blaming the model, the investigator has to check whether our own guidance recommended the bad info.</li>
+ <li><strong>gold_noise:</strong> Fix or drop the case.</li>
+</ul>
+<h3>Shipping a fix</h3>
+<p>Fixes for offline evals usually end up as a PR against the guidance files. Usually that's a rule in a theme, a worked example, or a dbt metric, depending on which of the buckets mentioned above the failure falls into. As part of the fix process, we aim to pair the proposed fix with an eval case that fails on <code>main</code>. This is effectively test-driven development for guidance, because if we can't write a case that fails without the change, we can't tell whether the change did anything or the agent just got lucky on that run.</p>
+<p>Then the harness runs the target case against <code>main</code> and against the branch. The diff compares pass rates rather than single verdicts, since going from 3/3 to 2/3 is probably noise; whereas going from 0/3 to 3/3 is more likely a “proper” fix.</p>
+<h2>Did it work?</h2>
+<p>On quality:</p>
+<ul>
+ <li><strong>Pass rate went from 50% to 83%</strong> across our full sweeps between late June and late August. That number is muddier than it looks, because the case set more than doubled over the same period and we fixed some of our own golds. The cleaner comparison is the original cases on the same model: about 50% in early July, about 80% by late July, and 89% by late August.</li>
+ <li><strong>The share of production queries that consulted a theme roughly doubled</strong>, from about 30% to about 65% (weekly average) between late July and late August.</li>
+</ul>
+<p>On adoption:</p>
+<ul>
+ <li><strong>Weekly active users approximately tripled</strong> in the four months post rollout.</li>
+ <li><strong>The share of weekly users who used it on three or more days that week went from 21% to 60%.</strong></li>
+</ul>
+<p>We can't prove the quality work <em>caused</em> the adoption. But building a habit is the signal we care about most, and people don't come back most days to a tool that gives them wrong numbers 🤷</p>

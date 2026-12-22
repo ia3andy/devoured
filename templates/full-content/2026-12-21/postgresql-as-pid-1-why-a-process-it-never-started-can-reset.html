@@ -1,0 +1,53 @@
+<h1>PostgreSQL as PID 1: Why a Process It Never Started Can Reset Every Connection (Part 2)</h1>
+<p><strong>What this covers:</strong> How a process that PostgreSQL never started can become a child of the postmaster in a container, why its death resets every connection, how to reproduce it with Docker, and how one flag prevents it.</p>
+<p>A PostgreSQL server running in a container can log these two lines and then go straight into crash recovery:</p>
+<pre><code>LOG:  server process (PID 48213) was terminated by signal 1: Hangup
+LOG:  terminating any other active server processes</code></pre>
+<p>Every connection drops, but the main PostgreSQL process, called the postmaster, keeps its process ID, so the server never appears to restart. PostgreSQL’s own processes handle signal 1 by reloading their configuration, so the process that died was almost certainly not part of PostgreSQL.</p>
+<p>That leaves two questions. How does a process that PostgreSQL never started end up as a child of the postmaster? And who sent the signal? Both have concrete answers, and we can watch the first one happen on a test machine in a few minutes.</p>
+<h2>Key Takeaways</h2>
+<ul>
+ <li>In a container without an init process, the postmaster runs as PID 1, so Linux makes it the parent of every orphaned process in that container, including programs PostgreSQL never started.</li>
+ <li>If an adopted process is killed by a signal, or exits with any code other than 0 or 1, the postmaster ends every session and runs crash recovery while keeping its own process ID.</li>
+ <li>A failed health check is enough: <code>pg_isready</code> exits with code 2 when the server does not respond, so a busy server can end up resetting itself.</li>
+ <li>PostgreSQL 17 and earlier log the dead process as a “server process”. PostgreSQL 18 labels it an “untracked child process”.</li>
+ <li>The fix is a real init process as PID 1: <code>docker run --init</code>, an init such as tini built into the image, or <code>shareProcessNamespace: true</code> on Kubernetes.</li>
+</ul>
+<h2>How does a process PostgreSQL never started become its child?</h2>
+<p>Every Linux process has a parent. When a parent exits before its child, the child becomes an orphan, and the kernel hands it to the init process, the process with PID 1. The init process adopts the orphan and collects its exit status when it finishes.</p>
+<p>On an ordinary server, PID 1 is usually systemd, so orphans never come near PostgreSQL. But in containers, things change. By default, each container has its own private set of process IDs, and the first program started inside it becomes PID 1 in that set. In the official postgres Docker image, that program ends up being the PostgreSQL server itself, so inside the container, the postmaster is PID 1.</p>
+<p>That means the postmaster adopts every orphan in the container. Orphans are more common than they sound. Any time a shell exits, or is killed, before a command it started has finished, that command becomes an orphan. A health check that runs through a shell, a script started with <code>kubectl exec</code>, or an <code>archive_command</code> that starts a command in the background can each leave one behind.</p>
+<h2>What does the postmaster do when an adopted process dies?</h2>
+<p>If the adopted process ends abnormally, the postmaster treats it exactly like a crash of one of its own processes. PostgreSQL’s own processes contain code that handles signal 1: they reload their configuration and carry on. A program like <code>sleep</code> has no such code, so Linux applies the default action for signal 1, which is to end the process.</p>
+<p>When a process ends, Linux tells its parent how it ended. For an adopted process, the postmaster’s child-exit code decides what to do:</p>
+<ul>
+ <li><strong>Exit code 0:</strong> Finished normally; carries on.</li>
+ <li><strong>Exit code 1:</strong> Stopped because of an ordinary error; carries on.</li>
+ <li><strong>Any other exit code:</strong> Failed in a way PostgreSQL does not expect; ends every session and runs crash recovery.</li>
+ <li><strong>Ended by a signal:</strong> Stopped before it could finish; ends every session and runs crash recovery.</li>
+</ul>
+<h2>Can we reproduce it?</h2>
+<p>Yes, with a temporary Docker container and a few plain commands. Because the official postgres image already runs the postmaster as PID 1, no special setup is needed.</p>
+<h3>Step 1: Start a test container</h3>
+<pre><code>docker run -d --name pg-no-init-test -e POSTGRES_PASSWORD=test postgres:16</code></pre>
+<h3>Step 2: Leave an orphan behind</h3>
+<p>We ask a shell inside the container to start <code>sleep</code> in the background and print its process ID. The shell exits straight away, so <code>sleep</code> becomes an orphan.</p>
+<pre><code>docker exec pg-no-init-test bash -c 'sleep 600 &amp; echo $!'</code></pre>
+<h3>Step 3: Send signal 1 and read the log</h3>
+<pre><code>docker exec pg-no-init-test bash -c 'kill -HUP [PID]'</code></pre>
+<p>Following this command, the log will show the server terminating active processes and performing crash recovery.</p>
+<h2>Who sent the signal?</h2>
+<p>PostgreSQL cannot tell us. Linux tells a parent how its child died, but not who sent the signal. To find the sender, we need help from outside PostgreSQL, such as the Linux audit system (auditd), which can record signal events on the host.</p>
+<h2>How do we stop it from happening?</h2>
+<p>We give the container a real init process as PID 1. A small init such as tini does the job PID 1 is meant to do: it adopts orphans and quietly collects them when they exit.</p>
+<ul>
+ <li><strong>With Docker:</strong> Use the <code>--init</code> flag.</li>
+ <li><strong>With Kubernetes:</strong> Build an init like tini into the image or set <code>shareProcessNamespace: true</code> in the pod spec.</li>
+</ul>
+<h2>Frequently Asked Questions</h2>
+<h3>Why does PostgreSQL run as PID 1 in a Docker container?</h3>
+<p>By default, each container has its own private set of process IDs, and the first program started inside it becomes PID 1. In the official postgres Docker image, that program is the PostgreSQL server itself.</p>
+<h3>Why does one dead process reset every PostgreSQL connection?</h3>
+<p>If a child of the postmaster is killed by a signal, or exits with any code other than 0 or 1, the postmaster ends every session and runs crash recovery. It has no way to know whether the dead process touched shared memory, so it takes the safe path.</p>
+<h3>Can a failed health check reset PostgreSQL?</h3>
+<p>Yes, if the postmaster has adopted it. <code>pg_isready</code> exits with code 2 when the server does not respond; any exit code other than 0 or 1 makes the postmaster end every session and run crash recovery.</p>

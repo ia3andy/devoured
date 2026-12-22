@@ -1,0 +1,115 @@
+<h2>GeoPolars: geospatial data types and operations for Polars</h2>
+<p>GeoPolars adds first-class geospatial data types to Polars. On top of being compatible with many existing Polars functionality, these data types also come with a suite of geo-specific expressions. They are regular Polars expressions, so they work in lazy queries and the streaming engine like any other.</p>
+<ul>
+ <li><strong>Native geometry types</strong>: points, line strings, polygons and their multi forms, in 2D, with <code>z</code> and with <code>m</code>, stored as <a href="https://geoarrow.org/">GeoArrow</a>.</li>
+ <li><strong>Checked at plan time</strong>: a mismatched type or an unsupported operation is refused while the query is built, not halfway through running it.</li>
+ <li><strong>CRS-aware</strong>: every geometry column carries its CRS. Reprojection is backed by PROJ, and area and distance are measured on their ellipsoid for longitude/latitude.</li>
+ <li><strong>GeoParquet</strong>: read and write it with Polars' own Parquet readers and writers.</li>
+</ul>
+<p>To learn more, read the <a href="https://github.com/pola-rs/geopolars/tree/main/docs/source/geo">user guide</a>.</p>
+<h2>GeoPolars in action</h2>
+<p>To get a feel for how GeoPolars works. This should be pretty familiar for anyone who's worked with Polars before!</p>
+<h3>Native geometry types</h3>
+<p>Points, line strings, polygons and their multi forms live in the same columnar memory as the rest of your data, and carry their CRS in their type:</p>
+<pre><code>import polars as pl
+
+import geopolars as geo
+
+cities = pl.DataFrame(\{
+    "city": ["Amsterdam", "Paris", "Berlin"],
+    "lon": [4.90, 2.35, 13.40],
+    "lat": [52.37, 48.86, 52.52],
+}).with_columns(
+    location=geo.point("lon", "lat", crs="EPSG:4326"),
+)
+print(cities)
+</code></pre>
+<pre><code>shape: (3, 4)
+┌───────────┬──────┬───────┬──────────────────────────┐
+│ city      ┆ lon  ┆ lat   ┆ location                 │
+│ ---       ┆ ---  ┆ ---   ┆ ---                      │
+│ str       ┆ f64  ┆ f64   ┆ ext[point[xy] EPSG:4326] │
+╞═══════════╪══════╪═══════╪══════════════════════════╡
+│ Amsterdam ┆ 4.9  ┆ 52.37 ┆ \{4.9,52.37}              │
+│ Paris     ┆ 2.35 ┆ 48.86 ┆ \{2.35,48.86}             │
+│ Berlin    ┆ 13.4 ┆ 52.52 ┆ \{13.4,52.52}             │
+└───────────┴──────┴───────┴──────────────────────────┘
+</code></pre>
+<h3>CRS-aware by default</h3>
+<p>Measure on the ellipsoid or on the plane, and reproject with PROJ. Mixing two coordinate systems is refused:</p>
+<pre><code>trip = pl.DataFrame(\{
+    "from_lon": [4.90], "from_lat": [52.37],  # Amsterdam
+    "to_lon": [2.35], "to_lat": [48.86],      # Paris
+}).select(
+    start=geo.point("from_lon", "from_lat", crs="EPSG:4326"),
+    end=geo.point("to_lon", "to_lat", crs="EPSG:4326"),
+)
+
+trip.select(
+    meters=pl.col("start").geo.distance("end"),  # on the ellipsoid
+    degrees=pl.col("start").geo.distance("end", distance_method="planar"),
+)
+# meters: 430081.43, degrees: 4.34
+
+trip.select(pl.col("start").geo.to_crs("EPSG:28992").geo.distance("end"))
+# ValueError: the points declare different CRSs, EPSG:28992 and EPSG:4326;
+# use `to_crs` to bring one onto the other first
+</code></pre>
+<h3>Fast, and streaming</h3>
+<p>Simple operations run natively on the Arrow data, the more nuanced ones on GEOS. They are regular Polars expressions, so they also run on the streaming engine:</p>
+<pre><code>amsterdam = geo.point(pl.lit(4.90), pl.lit(52.37), crs="EPSG:4326")
+
+nearby = (
+    pl.scan_parquet("pings.parquet")
+    .with_columns(location=geo.point("lon", "lat", crs="EPSG:4326"))
+    .filter(pl.col("location").geo.distance(amsterdam) &lt; 50_000)  # meters
+    .collect(engine="streaming")
+)
+</code></pre>
+<h3>Checked at plan time</h3>
+<p>A mismatched type or an unsupported operation is rejected while the query is built, before a single row is read:</p>
+<pre><code>query = (
+    pl.scan_parquet("pings.parquet")
+    .with_columns(location=geo.point("lon", "lat", crs="EPSG:4326"))
+    .with_columns(area=pl.col("location").geo.area())  # a point has no area
+)
+
+query.collect_schema()
+# TypeError: area does not accept a `geoarrow.point` column, got:
+# PointXY(meta=\{"crs":"EPSG:4326"}); pass `allow_non_polygons=True`
+# to give it an area of 0.0
+</code></pre>
+<h3>GeoParquet</h3>
+<p>Read and write it with Polars' own Parquet readers and writers:</p>
+<pre><code>import os
+os.environ["POLARS_GEOPARQUET_WRITE"] = "1.1"  # writing GeoParquet is opt-in
+
+# GeoParquet stores the CRS as PROJJSON
+cities.with_columns(geo.crs_to_projjson("location")).write_parquet("cities.parquet")
+
+pl.scan_parquet("cities.parquet").filter(pl.col("city") != "Paris").collect()
+</code></pre>
+<h2>Installation</h2>
+<p>Install the latest GeoPolars version with:</p>
+<pre><code>pip install polars[geo]
+</code></pre>
+<p>GeoPolars is before 1.0: expect breaking changes between releases. See <a href="https://github.com/pola-rs/geopolars/blob/main/docs/source/geo/installation.md">installation</a> in the user guide for what it requires and comes with.</p>
+<h3>Compile GeoPolars from source</h3>
+<ol>
+ <li>Install the latest <a href="https://www.rust-lang.org/tools/install">Rust compiler</a> and <a href="https://docs.astral.sh/uv/getting-started/installation/">uv</a>.</li>
+ <li>Install a toolchain for the bundled PROJ and GEOS: 
+  <ul>
+   <li>a C++ compiler and CMake, for both.</li>
+   <li>SQLite, both the library and the <code>sqlite3</code> binary, for PROJ only. On Debian or Ubuntu: <code>sudo apt-get install build-essential cmake sqlite3 libsqlite3-dev</code>.</li>
+  </ul></li>
+ <li>From the root of the repository, choose one of the following: 
+  <ul>
+   <li><code>make install</code>, an unoptimised build, with fast compile times.</li>
+   <li><code>make install-release</code>, an optimised build, with long compile times.</li>
+  </ul></li>
+</ol>
+<p>Both set up a virtual environment in <code>.venv</code> with GeoPolars installed. Run <code>make help</code> to see the other targets.</p>
+<h2>Contributing</h2>
+<p>Want to contribute? Read our <a href="https://github.com/pola-rs/geopolars/blob/main/docs/source/geo/development/contributing/index.md">contributing guide</a> and check the <a href="https://github.com/pola-rs/geopolars/issues">issue tracker</a>.</p>
+<h2>License</h2>
+<p>GeoPolars is licensed under the <a href="https://github.com/pola-rs/geopolars/blob/main/LICENSE">MIT License</a> (SPDX: <code>MIT</code>).</p>

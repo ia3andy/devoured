@@ -1,0 +1,90 @@
+<h1>Announcing external shards in Neki</h1>
+<p>If you've been around long enough, you've probably used the strangler fig pattern to replace an old API. You put a router in front of your current API and over time redirect all traffic to a new one.</p>
+<p>But you've probably never done that with a database. Without a router intercepting queries, migrations take a lot of planning leading up to the fraught moment of cutting over your application to the new database. Praying and hoping that nothing gets lost in between.</p>
+<p>One of the keys to understanding Neki, horizontally sharded Postgres, is its router. It's what makes many individual Postgres clusters look like one to your application. Until now, all of these shards were inside PlanetScale.</p>
+<p>This all changes with external shards on Neki, launching today. Your Neki database can now adopt your current database as one of its shards, routing queries to where your data already is: including Amazon RDS, Aurora, Google Cloud SQL, AlloyDB, Supabase, and even PlanetScale Postgres.</p>
+<h2>How it works</h2>
+<p>An external shard is an existing Postgres database that Neki treats as a shard in your cluster. Neki copies and replicates data from the external shard in the background, while the router allows you to redirect your application to Neki <em>before</em> your migration is complete.</p>
+<p>You can selectively move your applications to the Neki router and evaluate production queries while your existing Postgres database still serves them.</p>
+<p>Once all your applications connect through Neki and you’ve verified the copy, you're free to cut over at any time. Neki will briefly buffer writes while it applies the last changes and then route reads and writes to the managed shard.</p>
+<p>Your applications stay connected the whole time and see no downtime.</p>
+<h2>Migrating one app at a time</h2>
+<p>Consider this example of an online store.</p>
+<p>Say our <strong>checkout</strong> API <em>writes</em> each new order to <code>public.orders</code> on PlanetScale Postgres, and a <strong>shipping</strong> worker <em>reads</em> that table. The table currently has five orders (<code>1001-1005</code>).</p>
+<p>If we move <strong>checkout</strong> to Neki first, how does <strong>shipping</strong> still see every order?</p>
+<p>With an external shard, we can deploy a new connection string to <strong>checkout</strong> and <strong>shipping</strong> independently, since Neki will route every read and write to the same Postgres database.</p>
+<h3>Connecting the external shard</h3>
+<p>Our source database in this case is <code>postgres-demo</code> and our destination is <code>neki-demo</code>.</p>
+<p>Use the PlanetScale Postgres import guide to configure the correct permissions and get started.</p>
+<ol>
+ <li>In <code>neki-demo</code>, open <strong>Clusters</strong> &gt; <strong>External shards</strong> and select <strong>PlanetScale database in this organization</strong>.</li>
+ <li>Name the external shard <code>pg-source</code> and select the <code>postgres</code> database on the <code>main</code> branch of <code>postgres-demo</code>.</li>
+ <li>We leave <strong>Connection is read-only</strong> unchecked so Neki can send writes to the source.</li>
+</ol>
+<h3>Updating the topology</h3>
+<p>When an external shard is first connected, Neki doesn't copy any rows.</p>
+<p>We first update the data topology in the Neki database so the router knows to send queries for <code>public.orders</code> to <code>pg-source</code>.</p>
+<p><strong>Note:</strong> In the example below we're migrating to a single shard in Neki, but you could also use this process to shard incoming data as part of the migration.</p>
+<pre><code>"shard_groups": [
+  \{ "uid": "main", "key_ranges": [\{ "shard_uid": "main" }] },
+  \{ "uid": "ext_postgres", "key_ranges": [\{ "shard_uid": "pg-source" }] }
+],
+"databases": \{
+  "postgres": \{
+    "authoritative_shard_group": "main",
+    "default_shard_group": "main",
+    "schemas": \{
+      "public": \{
+        "default_shard_group": "main",
+        "tables": \{
+          "orders": \{ "shard_group": "ext_postgres" }
+        }
+      }
+    }
+  }
+}
+</code></pre>
+<p>To copy existing orders to one of Neki's internal shards, you run a <code>MoveTables</code> workflow. First, add <code>"dry_run": true</code> to the options to verify grants. If the checks pass, run the command as shown below but make sure to replace <code>main</code> with your managed shard group ID. Our application roles already have the permissions they need on Neki, so we skip copying grants:</p>
+<pre><code>SELECT * FROM __neki.move_tables_create(
+  'import_postgres',
+  'postgres',
+  '\{
+    "default_shard_group": "main",
+    "schemas": \{"public": \{
+      "default_shard_group": "main",
+      "tables": \{"orders": \{"shard_group": "ext_postgres"}}
+    }}
+  }',
+  'postgres',
+  '\{
+    "default_shard_group": "main",
+    "schemas": \{"public": \{
+      "default_shard_group": "main",
+      "tables": \{"orders": \{"shard_group": "main"}}
+    }}
+  }',
+  ARRAY['public.orders'],
+  ARRAY['public.orders'],
+  '\{"skip_grants": true}'
+);
+</code></pre>
+<p>Neki then copies orders <code>1001-1005</code> to its managed shard and begins streaming WAL changes.</p>
+<p>Standard Postgres logical replication doesn't synchronize <code>nextval</code> values. At every switch (forward or reverse), Neki automatically advances the sequences on whichever side is taking writes so new rows never collide with existing keys.</p>
+<h3>Reading a new write</h3>
+<p>If you update the <strong>checkout</strong> API to target Neki, it will write first to the external shard. Which means <strong>shipping</strong> can read the order without issue and still use its existing connection string.</p>
+<p>After placing the order, you can query the original PlanetScale Postgres directly, and you'll see order <code>1006</code>.</p>
+<p>Next you can check if it ever made it to Neki's copy via the streaming WAL. You should see Neki has order <code>1006</code> as well.</p>
+<p>You can run <code>__neki.differ_create('import_postgres', 'pre_cutover')</code> to take a consistent snapshot on both databases and confirm every row matches before switching traffic.</p>
+<h3>Verify and cut over</h3>
+<p>Now we can point <strong>shipping</strong> at <code>neki-demo</code> as well. Then every client application is on Neki and yet <code>postgres-demo</code> is still serving the data.</p>
+<p>So it's time to cut over. With one SQL call, Neki can switch traffic:</p>
+<pre><code>SELECT * FROM __neki.workflow_switch_traffic(
+  'import_postgres',
+  '\{"enable_reverse_replication": true}'
+);
+</code></pre>
+<p>With reverse replication enabled, changes to Neki shards are streamed back to the external shard. That way, if anything unexpected turns up, <code>__neki.workflow_reverse_traffic('import_postgres')</code> flips reads and writes straight back to postgres-demo without losing a single write.</p>
+<p>Once you're ready, <code>__neki.workflow_complete('import_postgres', NULL)</code> cleans up the replication slots and completes migration.</p>
+<h2>Try it out today</h2>
+<p>We have import guides for Amazon RDS, Aurora, Google Cloud SQL, AlloyDB, Azure Database for PostgreSQL, Supabase, and PlanetScale Postgres. For any other Postgres database, follow the guide for any Postgres source.</p>
+<p>If you'd like help planning your migration to Neki, email us at migrations@planetscale.com.</p>

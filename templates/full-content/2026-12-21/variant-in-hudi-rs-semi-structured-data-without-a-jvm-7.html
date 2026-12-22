@@ -1,0 +1,92 @@
+<p>hudi-rs 0.7.0 reads and writes Hudi <code>VARIANT</code> columns without a JVM. You can keep each event intact, query individual fields, and use shredding to skip row groups that cannot match a filter.</p>
+<h2>Why Variant?</h2>
+<p>Application logs, API responses, product attributes and tool outputs from AI agents often contain semi-structured data. As the format evolves, we want to preserve each payload and still query individual fields.</p>
+<p>Take a clickstream log. You want to find events with more than two clicks, but two producers report the count differently.</p>
+<pre><code>[
+  \{"user": "alice", "clicks": 3},
+  \{"user": "bob", "clicks": "n/a", "tags": ["new"]}
+]
+</code></pre>
+<p>We want Alice's event to match. We also want to keep Bob's original <code>"n/a"</code> and his new <code>tags</code> field. A JSON string preserves both events, but each query has to parse text to find the count.</p>
+<p>With a Hudi <code>VARIANT</code> column, we can ask for <code>clicks</code> as an integer and still retrieve Bob's original event.</p>
+<h2>How Variant Stores Data</h2>
+<p>Variant is an open binary encoding for semi-structured data. It started with Spark's <code>VariantType</code> and became part of the Parquet specification. Hudi has used this format since 1.2, and hudi-rs uses it too.</p>
+<p>A Variant is stored in two binary fields. <code>metadata</code> holds a dictionary of key names, and <code>value</code> holds the encoded data. To find <code>"alice"</code>, the reader looks up <code>user</code> in the dictionary, then follows its field ID to the offset in the object's index. It can jump straight to the string without decoding the click count.</p>
+<ul>
+ <li><strong>Header</strong> (<code>0x11</code>). Bits 0–3 give version 1. Bit 4 marks the keys as sorted and unique. Bits 6–7 encode <code>offset_size_minus_one</code>. Add one to get the width in bytes of the dictionary size field and each key offset. Here the bits are <code>00</code>, so each field occupies one byte.</li>
+ <li><strong>Dictionary size</strong> (<code>0x02</code>). The dictionary contains two keys.</li>
+ <li><strong>Key offsets</strong> (<code>0x00 0x06 0x0A</code>). The first two offsets mark the start of each key. The last marks the end of the key bytes.</li>
+ <li><strong>UTF-8 key bytes</strong> (<code>clicksuser</code>). Bytes 0–5 spell <code>clicks</code> (ID 0), and bytes 6–9 spell <code>user</code> (ID 1).</li>
+</ul>
+<p>The object has a separate set of offsets into its encoded values. For <code>user</code>, offset 2 points to <code>0x15</code>. The low two bits identify a short string. The upper six bits give its length (<code>0x15 &gt;&gt; 2 = 5</code>), so the reader takes the next five bytes to get <code>alice</code>.</p>
+<h2>Why Shredding Helps</h2>
+<p>So far each event is <strong>unshredded</strong>. The object's index helps us find <code>clicks</code> within one event. But Parquet sees the entire object as a binary value, so its statistics cannot tell us whether any event in a row group has more than two clicks.</p>
+<p>Shredding moves selected fields into typed Parquet columns. Suppose we choose a string for <code>user</code> and an <code>INT64</code> for <code>clicks</code>. Alice's count goes into the integer column. Bob's <code>"n/a"</code> stays in <code>clicks.value</code>, the binary <strong>residual</strong> for that field. His <code>tags</code> stay in the object's top-level residual.</p>
+<p>Bob's typed slot is null even though the key is present. Asking for an integer returns SQL <code>NULL</code>, while reading the full event recovers <code>"n/a"</code> from the residual.</p>
+<p>Parquet can now compress the counts as integers and record their minimum and maximum for each row group. When those bounds cover every count, a reader can skip row groups that cannot match a filter.</p>
+<pre><code>optional group payload (VARIANT(1)) \{
+  required binary metadata;
+  optional binary value;                 // residual: whatever did not shred
+  optional group typed_value \{
+    required group user \{
+      optional binary value;             // used when user is not a string
+      optional binary typed_value (STRING);
+    }
+    required group clicks \{
+      optional binary value;             // used when clicks is not an integer
+      optional int64 typed_value;
+    }
+  }
+}
+</code></pre>
+<table>
+ <thead>
+  <tr>
+   <th>Residual <code>value</code></th>
+   <th><code>typed_value</code></th>
+   <th>Meaning</th>
+  </tr>
+ </thead>
+ <tbody>
+  <tr>
+   <td>Absent</td>
+   <td>Absent</td>
+   <td>A missing object field</td>
+  </tr>
+  <tr>
+   <td>Present</td>
+   <td>Absent</td>
+   <td>The encoded value, including an explicit Variant null</td>
+  </tr>
+  <tr>
+   <td>Absent</td>
+   <td>Present</td>
+   <td>A fully shredded value</td>
+  </tr>
+  <tr>
+   <td>Present</td>
+   <td>Present</td>
+   <td>An object with both shredded and residual fields</td>
+  </tr>
+ </tbody>
+</table>
+<p>SQL <code>NULL</code> for the entire column is represented by an absent outer group. A Variant null is a present value with its own binary encoding.</p>
+<h2>Reading and Writing Variant in Hudi</h2>
+<p>Hudi defines <code>VARIANT</code> in its type system, and hudi-rs supports it in both copy-on-write (COW) and merge-on-read (MOR) tables.</p>
+<p>Files in the same table can use different layouts. An older file might store the entire event in binary while a newer one shreds <code>clicks</code>. A query still sees one <code>payload</code> column. When it asks for the full event, hudi-rs combines the typed fields with the residual.</p>
+<h2>Try It Out</h2>
+<h3>Create the example table in Rust</h3>
+<pre><code>cargo add hudi@0.7 arrow-array@59 arrow-schema@59 futures
+cargo add parquet@59 --features variant_experimental
+cargo add tokio --features macros,rt-multi-thread
+</code></pre>
+<h2>Making Variant Scans Fast</h2>
+<p>The Rust and DataFusion queries above extract only <code>clicks</code> from each payload. The hudi-rs streaming reader can reduce the work of reading and filtering those counts in three ways.</p>
+<p><strong>Optimization 1: Reuse the typed array.</strong> Consider a batch with Alice's original three clicks and Carol's seven, both stored as integers. The streaming reader can reuse the array Parquet decoded without rebuilding either event.</p>
+<p><strong>Optimization 2: Project before merging updates.</strong> On a MOR table, the same update could leave Alice's original count of three in the base file and her new count of four in a log. If the key and timestamp determine which row wins, hudi-rs can extract both counts first. The merger then carries only the counts and the fields it needs to choose the winner.</p>
+<p><strong>Optimization 3: Skip row groups.</strong> Our filter selects events with more than two clicks. In the figure below, row groups 1 and 2 both have a typed maximum of two. In the first, that covers every count, so hudi-rs skips the group. In the second, one value is missing from the statistics. Only by reading the residual can hudi-rs tell whether that value matches.</p>
+<h2>Benchmark Results</h2>
+<p>We compared hudi-rs and Hudi Spark on Amazon S3 using 524,288 rows in eight base files per table. We tested both COW and MOR, with and without shredding. Each query counted and summed the integer field <code>qty</code> in the Variant column <code>v</code>. The full scan included every row. The selective scan matched about 5%. Both engines returned the same results in every run.</p>
+<h2>Next Steps</h2>
+<p>The initial roadmap is complete. Next steps include inferring shredding targets from the data, supporting nested Variant targets, and extending SQL extraction to decimals and timestamps.</p>
+<p>Share feedback on GitHub or in the Hudi community Slack.</p>

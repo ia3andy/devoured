@@ -1,0 +1,100 @@
+<h4>Honeycomb Goal Agents: AI SRE Done Right</h4>
+<p>Honeycomb Goal Agents are AI SRE coworkers that join your team proactively, not just reactively. Personal agents answer questions about production with evidence; goal agents run on goals you define, checking releases, instrumentation, cost, agent quality, and resolving incidents with autonomy you match to risk.</p>
+<p>In April 2025, a developer noticed that switching between machines kept logging them out of Cursor. They emailed support and got a reply from “Sam,” who explained that Cursor now limited each subscription to one device as a security measure. Cursor had no such policy. Sam was an AI support agent, and the logouts had come from a change Cursor made to session security that week. Co-founder Michael Truell corrected the record on Reddit, but by then, the invented rule had been passed around Reddit and Hacker News and some customers had canceled.</p>
+<p>We don't know how Cursor's agent was built. The failure is familiar, though: the agent had a real symptom to explain and nothing in its context explained it, so it wrote a plausible reason and sent the email without a person reviewing it.</p>
+<p>This is how most support assistants work now. The customer talks to an agent, and the agent decides what to look up and which tools to call before it asks the model to write a reply. A model can pass every pre-production eval in that setup and the agent can still send an answer like Sam's, because the failure lived in the area between what the agent knew and what it said.</p>
+<p>This article covers how LLM evals in production change when the model sits behind an agent, and how to turn agent eval results into Service Level Objectives (SLOs) that point you at the trajectory behind a quality regression.</p>
+<h2>What are LLM evals when an agent is involved?</h2>
+<p>LLM evals are structured methods for measuring whether a model's outputs meet a defined quality bar. When an application makes one model call per request, the eval grades one response, usually for correctness, faithfulness to source context, answer relevancy, or safety.</p>
+<p>An AI agent produces many outputs per request. For example, a support agent handling a billing question might classify the intent, search the help center, call a billing API, check whether a refund is allowed, and then draft the reply. Each of those is an LLM call or a tool call, and each can fail on its own. The customer only reads the last one.</p>
+<p>So agent evals happen at more than one level:</p>
+<ul>
+ <li><strong>Final response. </strong>Correctness, faithfulness, answer relevancy, and safety still apply to what the customer reads. For an agent, faithfulness means the reply is supported by what the agent actually retrieved and what its tools actually returned. A low faithfulness score is still how most teams operationalize LLM hallucination detection.</li>
+ <li><strong>Tool use. </strong>Whether the agent picked the right tool with valid arguments and then read the result correctly.</li>
+ <li><strong>Trajectory. </strong>Whether the path made sense. Long loops and calls that contribute nothing to the answer both show up here.</li>
+ <li><strong>Task success. </strong>Whether the customer's problem got resolved or got escalated to a person when the agent couldn't resolve it.</li>
+</ul>
+<p>These levels compound. If each step in a five-step workflow meets the bar 97% of the time, the full run meets it about 86% of the time.</p>
+<p>There is still no single standard for running these evals. Teams combine reference-based checks, human review, heuristics, and LLM-as-a-judge, where a second model scores a response or a whole trajectory against a rubric. Ragas and DeepEval both include metrics for tool-call accuracy and goal completion, and Promptfoo can run multi-turn agent tests. The framework matters less than whether the evals target the failures your customers would actually notice.</p>
+<h2>Why offline evals are not enough for agents</h2>
+<p>Offline evals catch regressions before release. A golden dataset of conversations lets you compare models, prompts, tool definitions, and retrieval strategies on the same inputs, and it belongs in CI.</p>
+<p>Agents make that dataset much harder to build. A test case used to be a prompt and an expected answer. For an agent it is a starting state, including the customer's account record and whatever each API will return when the agent calls it. In an offline run those APIs are mocked, and a mock returns exactly what you told it to. Production APIs time out. Sometimes, one starts returning a different response schema on a Tuesday afternoon, and nobody tells the team that owns the agent.</p>
+<h3>Production inputs outgrow the golden dataset</h3>
+<p>No test set at Cursor could have contained the logout symptom, because the symptom didn't exist until the session change shipped. The company's own deploy created the input that broke the support agent. That pattern is common with agents. A renamed field in an internal API or an archived help center article changes what the agent sees, and the offline score won't move at all.</p>
+<p>Production evals also work without ground truth. Nobody has written the correct answer for a live conversation, so production evals grade properties of the run instead, such as whether the reply is faithful to the tool outputs and whether the task was completed.</p>
+<h3>Rare failures only appear at scale</h3>
+<p>An agent handling 100,000 conversations a day with a 2% failure rate sends 2,000 bad outcomes a day. Each of those conversations may involve six or eight model and tool calls, so there are far more places for something to go wrong than in a single-call app.</p>
+<p>Offline and production evals cover different causes. When a production trajectory fails, add it to the offline set so the next release is tested against it.</p>
+<h2>Integrating LLM evals into production for AI agents</h2>
+<p>A production eval is only useful if you can get from the score back to the run it measured. With a single model call, that means attaching the score to one request. With an agent, the unit is the whole trace: a root span for the agent invocation, with child spans for every model call and tool call underneath it. The OpenTelemetry GenAI semantic conventions define operations for invoking an agent and executing a tool, along with a <code>gen_ai.conversation.id</code> attribute that ties the turns of a multi-turn conversation together.</p>
+<p>Write eval results onto that trace as attributes. A step-level score goes on the span for that step, and a trajectory score goes on the root. Alongside the scores, record the context you will want when quality drops:</p>
+<ul>
+ <li>model and prompt version for each LLM call</li>
+ <li>tool name and version, and the call's error status</li>
+ <li>retrieval source and the IDs of the documents returned</li>
+ <li>agent version or deployment</li>
+ <li>number of steps in the run</li>
+</ul>
+<h3>Inline vs. asynchronous evaluation</h3>
+<p>Inline evaluation runs inside the agent's loop, before an action takes effect. With agents, this usually looks like a guardrail at one specific step. A refund amount can be checked against the order before the billing tool is called. A drafted reply that states a policy can be checked against the policy documents before it is sent. Sam's email is the kind of output a check like that is meant to stop. The cost is latency and judge tokens on the path the customer is waiting on.</p>
+<p>Asynchronous evaluation, often called online LLM evaluation, grades completed runs after the customer already has the answer. It is where you watch trends and detect regressions, and it is where a judge can read the entire trajectory without slowing anyone down. Most agent teams end up with a few inline guardrails on high-risk actions and asynchronous evals on everything else.</p>
+<h3>Sampling production traffic</h3>
+<p>Judging an agent trajectory costs more than judging a single response, because the judge has to read every step and every tool output. On long runs, the eval can cost more than the run itself. There is no universal sampling rate. Base yours on:</p>
+<ul>
+ <li>what each eval costs per run</li>
+ <li>how varied your conversations and intents are</li>
+ <li>how much damage a bad action can do, which is higher when the agent can issue refunds or change accounts</li>
+ <li>how rare the failure you are looking for is</li>
+</ul>
+<p>The goal is to evaluate enough representative traffic to see meaningful changes without the evals becoming a second production workload.</p>
+<h2>Turning agent eval results into reliability targets</h2>
+<p>An eval result becomes operational once you decide what counts as an acceptable run and measure how often production meets that standard. Keep the pass condition separate from the target, because each one gets tuned on its own schedule.</p>
+<p>Take a billing agent. An LLM judge reads each sampled conversation and scores whether the issue was resolved and whether every policy claim in the reply is supported by a retrieved document. Those scores are the eval results. A conversation passes if it clears the threshold on both. The share of evaluated billing conversations that pass is the Service Level Indicator (SLI), and an SLO sets a target for it, such as 97% over 28 days.</p>
+<p>Set the SLO per agent or per intent. A billing agent that can move money deserves a stricter target than an agent that answers questions about keyboard shortcuts, and averaging them together hides problems in the one that matters more.</p>
+<h3>From eval score to pass/fail signal</h3>
+<p>Model-graded scores are not ground truth. Suppose the judge scores faithfulness from 0 to 1 and the team starts with 0.8 as the cutoff. Before trusting that number, pull fifty trajectories that scored between 0.7 and 0.9 and have someone from the support team read them. If most of the 0.75s turn out to be fine replies, lower the cutoff. Read the 0.85s closely too, since an invented policy written in fluent prose can score well. Check this separately for long and short conversations, since judges tend to score them differently.</p>
+<p>Recalibrate whenever the evaluator changes. A new judge model or an edited rubric can shift the score distribution even when the agent's behavior hasn't changed. For agent evals, changing what the judge sees counts too. If you start including tool outputs in the judge's context, faithfulness scores will move.</p>
+<h3>From pass/fail signal to SLO</h3>
+<p>With a calibrated pass condition, the SLI behaves like any other reliability signal. Instead of paging on individual bad conversations, alert when the error budget burns faster than the window allows. Burn rate alerting absorbs the normal noise of nondeterministic output and still fires on a sustained drop.</p>
+<p>Step-level signals make good companions to the task success SLO. Tool error rate, escalation rate, median steps per conversation, and the share of runs that hit a retry limit will often move before the judge scores do, and they cost almost nothing to compute on every run.</p>
+<p>A quality SLO won't catch every invented policy before a customer reads it, and some will still surface first as a support ticket. Honeycomb SLOs let you define and monitor these targets directly against production telemetry.</p>
+<h2>Investigating a production quality regression in an agent</h2>
+<p>An SLO burn alert only says that quality dropped, so the investigation starts in the trajectories behind it.</p>
+<p>Say the billing agent's task success SLO starts burning budget on a Thursday morning. The dashboard shows the pass rate falling from 97% to 91% over a few hours, with no deploy to the agent itself. Because the eval scores live on the same traces as the rest of the agent's telemetry, an engineer can split passing and failing runs and compare them across:</p>
+<ul>
+ <li>model version and prompt version</li>
+ <li>which tools were called, and each tool's version and error status</li>
+ <li>retrieval source</li>
+ <li>agent deployment</li>
+ <li>customer plan or segment</li>
+ <li>steps per run</li>
+ <li>tool latency</li>
+</ul>
+<p>In this example, nearly every failing run includes a call to the account status tool, and in those runs the tool returned an empty <code>plan</code> field. A backend team had renamed that field the night before. The agent didn't raise an error. It inferred the customer's plan from the conversation and wrote fluent, confident replies about billing terms that didn't apply to them, which is close to what happened with Sam. A response-only relevancy eval would have passed most of these, since the replies addressed the question. The faithfulness judge failed them because it could see the tool output, and nothing in it supported the claims.</p>
+<p>The solution here is a schema check on the tool response, along with a conversation with the team that owns the API.</p>
+<h3>Compare passing and failing trajectories</h3>
+<p>This kind of investigation depends on high-cardinality telemetry. You can't know in advance that the attribute that matters will be one field in one tool's response, so you need to be able to slice by any attribute on any span after the fact. Agent failures come from interactions between the model and everything around it, which makes this more important than it was for single-call apps. Honeycomb is built for that kind of exploration, and BubbleUp will surface the attributes that most distinguish the failing runs from the passing ones.</p>
+<h2>Common mistakes with production evals for AI agents</h2>
+<p>Production evals can give a team false confidence when the scores are read as objective measurements. These are the mistakes that come up most often with agents:</p>
+<ul>
+ <li><strong>Grading only the final reply. </strong>A judge that sees only the last message can't tell whether the reply matches what the tools returned. Give it the trajectory, or at least the tool outputs the reply depends on.</li>
+ <li><strong>Treating evaluator output as objective truth. </strong>An LLM judge is a model with its own biases. Validate it against human-reviewed trajectories before you build an SLO on it.</li>
+ <li><strong>Changing the evaluator without recalibrating. </strong>A new judge model or an edited rubric can shift the score distribution and invalidate your baseline. Adding context to the judge prompt can do the same.</li>
+ <li><strong>Sampling only cheap traffic. </strong>Long conversations cost the most to judge and are also where agents get lost. Skipping them hides the failures you most need to find.</li>
+ <li><strong>Using one target across every agent and intent. </strong>A refund flow and an FAQ flow have different failure costs. One aggregate number lets a regression in the refund flow hide inside healthy FAQ traffic.</li>
+ <li><strong>Mixing signals without saying how they relate. </strong>Judge scores, thumbs-down feedback, escalations to a person, and reopened tickets all measure quality differently. Decide which one the SLO uses and treat the others as supporting evidence.</li>
+ <li><strong>Picking thresholds before reading the outputs near them. </strong>A cutoff of 0.8 means nothing until someone has read the runs that scored 0.78 and 0.82.</li>
+</ul>
+<h2>Using eval-driven reliability signals in Honeycomb</h2>
+<p>Agent evals become actionable when the scores sit on the same traces as the rest of the system's telemetry. Honeycomb lets teams attach eval outcomes to agent traces and build AI observability SLOs on those results. When one of those SLOs burns, the trajectories behind it can be queried by any attribute.</p>
+<p>For multi-step agentic workflows, Agent Timeline shows each step an agent took in order, with the model calls and tool calls laid out together. When a trajectory fails its eval, you can open it and see the exact tool response the agent misread, along with what the model wrote next. The same approach applies to a RAG pipeline with a retrieval faithfulness SLO. It also covers an orchestrator that hands work to sub-agents, where each sub-agent can carry its own task success SLO.</p>
+<h2>Build a production feedback loop for your agent</h2>
+<p>Evals don't stop when an agent ships. Running them in production gives you a continuous read on whether real conversations meet your quality bar, and an SLO built on them makes a drop visible within hours. Connecting the scores to agent traces is what lets an engineer find the upstream change responsible. Failed trajectories then go back into the offline set for the next release.</p>
+<p>To explore AI agent and LLM observability on your own telemetry, try Honeycomb for free.</p>
+<h1>LLM evals FAQs</h1>
+<h3>What are LLM evals?</h3>
+<h3>How do you evaluate an AI agent in production?</h3>
+<h3>What is the difference between offline and production LLM evaluation?</h3>
+<h3>How does LLM-as-a-judge work for agents?</h3>
+<h3>How can eval results support an SLO?</h3>
+<h3>How much production traffic should teams evaluate?</h3>
