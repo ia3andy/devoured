@@ -1,0 +1,87 @@
+<h1>Your CI Build Can Reach the Entire Internet. It Shouldn't.</h1>
+<p>CI egress control limits where build machines can send data, reducing the risk that compromised dependencies expose tokens or source code. Learn why domain allowlists leave shared-host gaps, how Harness Cloud Egress Control applies URL and path policies to outbound HTTP and HTTPS traffic, and how to roll out default-deny rules on Linux and Windows builds.</p>
+<p>TL;DR</p>
+<ul>
+ <li><strong>CI build machines are high-value targets.</strong> They run third-party code with production-grade secrets, and by default they can send data anywhere.</li>
+ <li><strong>Recent CI supply chain attacks all ended the same way:</strong> an outbound request to a place the build never needed to go.</li>
+ <li><strong>Domain allowlists help, but they aren't enough.</strong> The destinations attackers use for exfiltration often share a hostname with the ones your build depends on.</li>
+ <li><strong>Harness CI Egress Control</strong> routes all outbound traffic from Harness Cloud build machines through a policy checkpoint that understands domains and paths. Decisions are made by Traceable, Harness's API security engine.</li>
+ <li><strong>Security teams define policy once</strong>, and every hosted build enforces it. If the policy engine can't be reached, traffic is blocked, not waved through.</li>
+</ul>
+<p>Think about what a typical CI build does in the first two minutes.</p>
+<p>It clones a repository. It pulls a base image. It installs a few hundred packages from npm, PyPI or Maven Central, and runs whatever install scripts those packages ship with. It downloads a CLI with curl | bash. Then, holding the cloud credentials, signing keys and deploy tokens it was given for the job, it builds something and sends it toward production.</p>
+<p>That machine has more privilege than most laptops in your company. It runs more code that nobody reviewed than any server you operate. And on most CI platforms it can open a connection to any host on the internet.</p>
+<p>We would never let a production database do that. CI has been the exception mostly because locking it down is inconvenient: builds need the internet, and nobody wants to be the person who broke the build.</p>
+<p>This post covers why that exception has become the most exploited gap in the software supply chain, why the obvious fixes don't close it, and how we built Egress Control for Harness CI so that security teams can decide exactly where builds are allowed to talk, down to the path.</p>
+<h2>The pattern behind CI breaches</h2>
+<p>Look at the CI incidents that made headlines over the last few years and a pattern shows up.</p>
+<p><strong>Codecov (2021).</strong> Attackers modified Codecov's Bash Uploader, a script thousands of teams fetched and ran in CI to upload coverage reports. For about two months, the altered script quietly sent the environment variables of every build that ran it to a server the attackers controlled. Those variables held cloud keys, tokens and credentials.</p>
+<p><strong>tj-actions/changed-files (2025).</strong> A popular GitHub Action used by more than 23,000 repositories was compromised. The malicious version read secrets out of the runner's memory. In most cases it wrote them to build logs, and in at least one case it sent them out with a POST request to a GitHub Gist.</p>
+<p><strong>Shai-Hulud (2025 onward).</strong> A self-replicating worm spread through npm packages. On every developer machine and CI runner it reached, it collected GitHub tokens, npm tokens and cloud credentials, then sent them to attacker-controlled endpoints and to public repositories created under the victim's own account.</p>
+<p>The way in was different each time: a vendor script, a third-party action, a transitive npm dependency. The way out was always the same. <strong>The stolen data left over the network, from a build machine that was allowed to talk to anything.</strong></p>
+<h2>What customers kept asking us for</h2>
+<p>When Harness Cloud customers talked to us about locking down hosted builds, their requests were remarkably consistent:</p>
+<ul>
+ <li><strong>Only approved destinations.</strong> Builds should reach the internal artifact proxy, the approved registries and the company's cloud account, and nothing else.</li>
+ <li><strong>Granular rules.</strong> A typical example: two storage buckets are both publicly accessible, and builds should be able to read from bucket A but never touch bucket B.</li>
+ <li><strong>Visibility.</strong> A record of what every build actually talked to, for audits, compliance evidence and incident response.</li>
+ <li><strong>Coverage for all traffic.</strong> HTTP, HTTPS and gRPC, including tools that ignore proxy settings.</li>
+ <li><strong>Every build OS, nothing to maintain.</strong> The same rules should apply to Linux, macOS and Windows builds alike, without an agent to install on each runner.</li>
+ <li><strong>Central management.</strong> The security team defines policy once and every hosted build picks it up.</li>
+</ul>
+<h2>Why a firewall rule isn't enough</h2>
+<p><strong>IP and port rules</strong> are what most network firewalls give you. They work well for fixed internal services, but most of the public internet sits behind shared CDN and cloud front ends with addresses that change constantly.</p>
+<p><strong>Domain filtering</strong>, based on DNS or the hostname a TLS connection asks for, is a big step up. The problem is that a domain is a coarse unit. github.com serves your organization's private repositories and also every stranger's gist. storage.googleapis.com is the hostname for every public Cloud Storage bucket in the world.</p>
+<p><strong>Request-aware filtering</strong> looks at the actual request: the method, the host and the path. That's the only layer that can tell github.com/acme-corp/payments.git from github.com/unknown-user/payments-fork.git.</p>
+<h2>How Harness CI Egress Control works</h2>
+<p>At a high level, every Harness Cloud build machine sends its outbound traffic through a Harness-managed egress gateway. The gateway runs <strong>outside the build machine</strong>, so nothing a build step does can switch it off or route around it.</p>
+<p>For each outbound request, the gateway does four things:</p>
+<ol>
+ <li><strong>Identifies the destination.</strong></li>
+ <li><strong>Inspects the request.</strong> For HTTPS, the gateway terminates TLS using a Harness certificate authority that the build machine trusts.</li>
+ <li><strong>Asks the policy engine.</strong></li>
+ <li><strong>Forwards or blocks the request, and records it.</strong></li>
+</ol>
+<h3>Domain filtering</h3>
+<p>The first layer is a list of allowed destinations, with wildcards for the services you trust.</p>
+<h3>Path-level filtering</h3>
+<p>Because the gateway sees the decrypted request, rules can match on the path as well as the host:</p>
+<table>
+ <tbody>
+  <tr>
+   <th>Rule</th>
+   <th>Effect</th>
+  </tr>
+  <tr>
+   <td>github.com/acme-corp/*</td>
+   <td>Allow clones and fetches from your organization's repositories</td>
+  </tr>
+  <tr>
+   <td>github.com/*</td>
+   <td>Deny everything else on the same host, including forks and gists</td>
+  </tr>
+  <tr>
+   <td>storage.googleapis.com/acme-build-cache/*</td>
+   <td>Allow your build cache bucket</td>
+  </tr>
+  <tr>
+   <td>storage.googleapis.com/*</td>
+   <td>Deny every other bucket, public or not</td>
+  </tr>
+ </tbody>
+</table>
+<h3>Powered by Traceable</h3>
+<p>The allow and deny decisions are made by <strong>Traceable by Harness</strong>, the same engine Harness customers already use to discover, monitor and protect API traffic.</p>
+<h3>Fail-closed by design</h3>
+<p>Every egress control has to decide what happens when the policy engine is unavailable. Ours blocks the request.</p>
+<h2>The part that takes some setup: certificate trust</h2>
+<p>Any system that inspects HTTPS depends on one thing: the client has to trust the inspecting certificate authority. On the build machine itself, it works out of the box. Inside your own containers, the Harness CA certificate is mounted into the build and its location is available in the HARNESS_CA_PATH environment variable.</p>
+<h2>Rolling out egress control without breaking builds</h2>
+<ol>
+ <li><strong>Find out what your builds actually talk to.</strong> Turn on Egress Control in monitoring mode first.</li>
+ <li><strong>Reduce the number of destinations.</strong></li>
+ <li><strong>Start with domains, then tighten shared hosts with paths.</strong></li>
+ <li><strong>Fix container trust once.</strong></li>
+ <li><strong>Treat denials as signals.</strong></li>
+</ol>
+<p>Egress control changes the question from "can we be sure nothing malicious ever runs in CI?", which no one can answer, to "if something does run, where can it send what it finds?" With Harness CI Egress Control, the answer is: only where you've decided it should.</p>

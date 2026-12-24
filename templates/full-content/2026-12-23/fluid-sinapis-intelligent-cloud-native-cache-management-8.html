@@ -1,0 +1,108 @@
+<p>Fluid is a cloud-native, distributed elastic cache acceleration framework. It caches data from remote storage into the local Kubernetes cluster and provides unified orchestration and management of cache resources, improving applications’ data access performance. As Fluid is used ever more widely in cloud-native scenarios, a growing number of users have raised the following requirements:</p>
+<p><strong>(1) Multi-source metric ingestion and perception.</strong> Data traffic metrics from external business systems, Fluid status metrics (cache capacity utilization, number of cache file replicas) and various other metrics lack unified aggregation and abstraction. This makes it hard for large models and agents to accurately judge whether the cache system is healthy, let alone correlate real business traffic pressure with Fluid’s cache efficiency metrics so that both can be considered together in later operations.</p>
+<p><strong>(2) Intelligent cache management decisions.</strong> Today, decisions such as scaling rely heavily on operators’ individual experience or on rule-based scaling, instead of having a large-model agent decide “under which conditions which action should be executed”. For example, given internal and external metrics across projects, should cache capacity be increased or should file warming be triggered first? When a traffic peak arrives, should capacity be scaled out in fixed steps? Such decision logic can hardly accommodate the differentiated needs of different business scenarios.</p>
+<p><strong>(3) Flexible and easy Fluid operations.</strong> In practice, metrics and parameters are numerous and environments are complex, so manual Fluid operations fall far behind business requirements. Without an LLM-agent framework for real-time monitoring and dynamic operation, cache breakdown often happens before scaling finishes; during traffic troughs there is no automatic scale-in mechanism, so compute and storage resources sit idle for long periods and cannot track the business rhythm. Adding replicas is also complicated for users to do themselves.</p>
+<p>The Fluid open-source community needs an elastic cache management system with agentic characteristics built for Fluid — a comprehensive system capable of autonomous perception, intelligent decision-making and skill execution.</p>
+<h2>What Is Fluid-Sinapis?</h2>
+<p>Fluid-Sinapis is a Fluid elastic cache management system built on an LLM-agent framework, designed to meet the needs of the Fluid users described above. Its core goal is to upgrade Fluid cache management from traditional “manual/rule-based management” to an “autonomous perception – intelligent decision – automatic execution” system with agentic (self-governing) characteristics, so that cache resources match the business rhythm dynamically and precisely.</p>
+<p><em>Figure 2-1 Fluid-Sinapis system architecture</em></p>
+<p><strong>Core problem addressed:</strong> This project addresses the problem that Fluid caching “can scale elastically, but struggles to judge when to scale, whether to scale and how to scale”. The resulting closed loop has six steps: scheduled collection of multi-source metrics → intelligent analysis by the Sinapis large model → generation of a cache execution plan → review of the plan by the Sinapis large model → invocation of Fluid skills for execution → recording of execution results.</p>
+<p><strong>Project scope:</strong> It does not replace Fluid’s own cache engines (Alluxio, JuiceFS, etc.) or its data orchestration capabilities, nor does it replace infrastructure such as Prometheus collection and Kubernetes scheduling, nor does it handle systemic failures such as underlying storage failures or network partitions. It focuses solely on cache management and scheduling.</p>
+<p><em>Figure 2-2 Fluid-Sinapis system web page</em></p>
+<h2>3. Core Features</h2>
+<p>The core of this project consists of three parts:</p>
+<p><strong>Multi-source heterogeneous metric collection and storage:</strong> data is collected in a pluggable way from three directions — Fluid cache status, the Kubernetes cluster and the business system itself — and is uniformly stored in a time-series database.</p>
+<p><strong>Agent intelligent cache decision layer:</strong> with multiple built-in Fluid cache policies, each round follows a fixed process of “read metrics, run model inference to generate an execution plan, independently review, invoke and execute”; if any step fails, subsequent actions stop.</p>
+<p><strong>Fluid Skills library</strong>: currently includes four built-in policies — cache capacity expansion, cache file warming, cache file removal and cache capacity reduction — together with the corresponding Fluid Skills.</p>
+<h3>3.1 Multi-Source Heterogeneous Metric Collection and Storage</h3>
+<p>This module aggregates Fluid system metrics, K8s cluster metrics and user-provided external metrics. After uniform structuring, the metrics are stored in Prometheus, providing data support for subsequent Agent decision-making.</p>
+<p><em>Figure 3-1 Schematic of multi-source heterogeneous metric collection</em></p>
+<p>Collectors are pluggable classes: adding a data source means registering a collector class, with no change to the core logic. Two active collection modes are currently built in:</p>
+<p><strong>Table 3-1 Multi-source heterogeneous metric contents</strong></p>
+<table>
+ <thead>
+  <tr>
+   <th><strong>Source</strong></th>
+   <th><strong>Collected content</strong></th>
+   <th><strong>Example metrics</strong></th>
+  </tr>
+ </thead>
+ <tbody>
+  <tr>
+   <td>Fluid system metrics</td>
+   <td>Total cache capacity, per-worker capacity, ready workers, used bytes, utilization</td>
+   <td>fluid_cache_capacity_bytes, fluid_workers, fluid_cache_used_ratio</td>
+  </tr>
+  <tr>
+   <td>Kubernetes cluster metrics</td>
+   <td>Node count, allocatable memory per node, ready pods, free memory</td>
+   <td>k8s_nodes, k8s_ready_pods, k8s_free_memory_bytes</td>
+  </tr>
+  <tr>
+   <td>User external system metrics</td>
+   <td>File access time, file size, file access frequency</td>
+   <td>model_file_last_access_time, model_file_size_bytes, model_file_access_count</td>
+  </tr>
+ </tbody>
+</table>
+<p>All metrics are uniformly encapsulated and written to Prometheus, then read by the Agent, forming a separated “write channel + read channel” structure: collectors only write, the Agent only reads, and Prometheus decouples the two.</p>
+<h3>3.2 Agent Autonomous Planning and Decision-Making</h3>
+<p>This layer handles cache policy management and autonomous planning decisions. By connecting external large models (DeepSeek, GLM and others, all user-configurable) and combining real-time system monitoring metrics, built-in default cache policy Skills and gradually accumulated custom policy Skills, it enables intelligent Agent decisions. During the Agent Loop, the large model first obtains system monitoring metrics, analyses and judges the current operating state of the cache system, then, based on the inference results, selects and loads the appropriate policy Skill on demand, and uses the policy rules and operational guidance defined there to complete cache optimization decisions and operation sequence planning, finally producing a Fluid execution plan.</p>
+<p><em>Figure 3-2 Agent autonomous planning and decision flow</em></p>
+<p>Users can freely configure the large model used at each stage. We recommend SinapisAI, because it can automatically match and select a suitable large model based on user requirements and model capabilities.</p>
+<p><em>Figure 3-3 System large-model and agent configuration</em></p>
+<h3>3.3 Fluid System Operation Skills</h3>
+<p>The Fluid Skills in this project are implemented against the standard Skill specification. The current version provides four Fluid operation skills: cache file preloading, cache file removal, cache capacity expansion and cache capacity reduction. Once the autonomous planning layer has generated an execution plan and it has passed review, the corresponding execution Skill in this layer is invoked, which in turn calls the encapsulated Fluid operation methods to complete the specific cache operation and dynamically adjust the Fluid distributed elastic cache system. The following is an example of the cache capacity expansion skill.</p>
+<ul>
+ <li>SKILL.md (name, description, applicable scenarios — used by the LLM to judge “when to use it”)</li>
+</ul>
+<pre><code>name: expand_cache
+description: |
+Expand the storage capacity of the Fluid cache system. Call this when cache utilization is too high (e.g. &gt;85%) or
+when a capacity bottleneck is anticipated. Scaling by ratio or by absolute value is supported.
+Note: a single expansion should be a fixed capacity, for example: 40GB.</code></pre>
+<p>scripts (call Fluid interfaces to actually perform the operations)</p>
+<pre><code>def expand_skill( **kwargs):
+# Check 1: capacity of a single expansion
+# Check 2: total capacity limit
+# Call the Fluid API
+# Verify that the expansion succeeded</code></pre>
+<h3>3.4 User External Metrics and Custom Policies</h3>
+<p><strong>(1) User external metrics</strong></p>
+<p>Users can ingest custom metric data from their business systems into this system. Configure the user_system field in config.yml; the configuration is hot-reloaded, so no service restart is needed after changes — the server automatically detects and loads these fields.</p>
+<p>Once config.yml is configured, send the corresponding metric data to this system through the HTTP interface.</p>
+<p><strong>(2) Custom cache policies</strong></p>
+<p>Users can write custom cache policy skills to inject their own cache decision logic. Custom policy templates live under server/agent/skills/user_skills/ and are scanned and loaded automatically by the framework on every round, with no restart required. The format must follow the skill specification: name + description + Markdown body:</p>
+<p>The two can be used separately or together: after user-defined metrics are ingested → the custom policy script reads those metrics to make a judgment → the Agent’s planning and review stages follow that judgment.</p>
+<p>When a custom policy and a built-in policy reach different conclusions for the same operation (such as expand), the custom policy prevails.</p>
+<h2>4. Comparison of Effectiveness</h2>
+<p>This project delivers intelligent management of Fluid caches through an LLM Agent approach. Compared with traditional code-based and hard-configured policies, it offers the following advantages:</p>
+<p><strong>(1) Better decision generalization when multiple metrics act together</strong></p>
+<p>For example, consider a code-based cache policy: if the access count exceeds 100, cache the file.</p>
+<p>In simple scenarios this policy can produce the same result as an Agent, but in complex ones it cannot. Suppose 10 GB of cache capacity remains and three hot files all need caching: file1 (7 GB), file2 (5 GB) and file3 (4 GB). They cannot all fit in the cache at once. The code-based policy cannot accurately judge which files to cache first, whereas the Agent can weigh file-size metrics and choose the files with the greatest benefit, namely file2 (5 GB) and file3 (4 GB), to cache.</p>
+<p><strong>(2) Stronger hyperparameter setting and boundary adaptability</strong></p>
+<p>For example, consider code-based scaling: if cache usage exceeds 80%, add one worker.</p>
+<p>With this policy, when cache usage is already 79% and a hot file arrives whose size exceeds the remaining capacity, no scaling is performed because the 80% threshold has not been crossed, so the hot file never gets enough capacity to be cached. An Agent policy, by contrast, recognizes that usage is close to the threshold and that the hot file needs caching, so it scales out first and then caches the file.</p>
+<p><strong>(3) Lower requirements for developing and maintaining new policies</strong></p>
+<p>When a new policy requirement appears, developing one in code form often means adding dozens of lines of source code, whereas an Agent-based policy can be implemented by adding just a few lines of description. This lowers the technical bar for developers and reduces maintenance cost as well.</p>
+<h2>5. Community Support</h2>
+<p>As the initiator of the Fluid-Sinapis open-source project component, Sinapis is honored to launch fluid-sinapis together with our partners in the Fluid open-source community, and sincerely thanks the Fluid open-source community for its support and help with this project.</p>
+<blockquote>
+ <p>“Fluid-Sinapis brings together cache, cluster and business metrics, uses a large-model agent to analyze the state and generate a plan, and then calls skills to perform cache operations. We hope that, on top of diverse large-model agent capabilities, users can more easily meet their system optimization goals and constraints and reduce the burden of policy development and system management.” <strong>— Jian-Dong Liu, SinapisAI, initiator of the Fluid-Sinapis project</strong></p>
+</blockquote>
+<blockquote>
+ <p>“The value of Fluid-Sinapis lies in turning cache management from manual operation into intelligent Agent management. In the past, users hand-wrote YAML to set warming and replicas; now they only need to collect the relevant metrics and leave perception, planning and execution to the agent. Special thanks to the Sinapis open-source team for turning this idea into a system component and sharing it with the Fluid open-source community — an excellent example of open-source collaboration.” <strong>— Yang Che, Alibaba Cloud, co-founder of the Fluid open-source community</strong></p>
+</blockquote>
+<h2>6. What’s Next</h2>
+<p>The current 0.1 release is a starting point that runs, can be observed and can be extended. The next steps fall roughly into three layers.</p>
+<p><strong>(1) Earlier judgment:</strong> the next step is to introduce time-series forecasting, matching known schedules against historical access curves, so that scaling moves from firefighting to preparation. This layer does not require changing the existing architecture — only a new type of observation source and a new type of policy.</p>
+<p><strong>(2) Broader compatibility:</strong> cache operation skills currently support only Alluxio Runtime; JuiceFS, ThinRuntime and other runtimes will follow. Because parameter semantics differ, abstraction is needed at the skill layer so that “expand, warm, clean” carry unified semantics across engines.</p>
+<p><strong>(3) Finer observation:</strong> today we can obtain Fluid cache capacity and file access heat, but not origin-fetch latency or per-file benefit. Once these are added, cache benefit can be quantified, and decisions can move from “looks reasonable” to “calculable”.</p>
+<h2>7. Contributing</h2>
+<p>The project is open-sourced under the Apache 2.0 license and follows the CNCF Code of Conduct. If you also use Fluid to manage caches, you are welcome to try it out and to open issues and pull requests.</p>
+<ul>
+ <li>Project repository: <a href="https://github.com/fluid-cloudnative/fluid-sinapis">https://github.com/fluid-cloudnative/fluid-sinapis</a></li>
+ <li>0.1.0 release: <a href="https://github.com/fluid-cloudnative/fluid-sinapis/releases/tag/v0.1.0">https://github.com/fluid-cloudnative/fluid-sinapis/releases/tag/v0.1.0</a></li>
+ <li>Quick start: https://github.com/fluid-cloudnative/fluid-sinapis/blob/master/docs/en/quick-start.md</li>
+ <li>Slack: join the CNCF Slack (https://cncf-slack.netlify.app/) and head to the #fluid channel to join the discussion.</li>
+</ul>

@@ -1,0 +1,91 @@
+<h1>Decomposition is not microservices</h1>
+<p>Microservices was named in 2014: <em>"an approach to developing a single application as a suite of small services, each running in its own process"</em>. The idea: decompose a monolith so it can be maintained, scaled, and kept running in parts.</p>
+<p>This definition ties two decisions together. And since then, most architectural debates have concentrated on the "weld" — rather than on either decision.</p>
+<p><strong>The first decision is decomposition.</strong> Where the seams in your system are. What talks to what, through which contract, and what each part is allowed to know about the others. It is a design question; it is answered during the initial system development; and it is expensive to change afterward.</p>
+<p><strong>The second decision is packaging.</strong> Which parts share a program, and how many programs run, on how many machines, across how many network hops, through how many deployment pipelines? Those are operational questions; they are answered at deployment; and they should be cheap to change.</p>
+<p>The pattern forces a single decision: one service, one process. Production has its own reasons to decide — the budget, the nodes, the latency it can accept. Nothing says where one decision ends and the other begins.</p>
+<blockquote>
+ <p>Moving away from the strict pattern is not a fringe position. Google surveyed its own infrastructure teams and found that the approach <em>"often backfires, introducing challenges that counteract the benefits the architecture tries to achieve"</em>; its answer is to write applications as logical monoliths and <em>"offload the decisions of how to distribute and run applications to an automated runtime"</em>. Uber, at around 2,200 microservices, reorganized around <em>"collections of related microservices... We call these domains"</em>.</p>
+</blockquote>
+<p>Decompose by design, then aggregate for efficiency. A claim like this one requires proof.</p>
+<h2>The shape to start from</h2>
+<p>The pattern splits a system <em>"around business capability"</em> rather than by technical layer. Each service owns an area of the business, talks to the others over the network, and is deployed as its own program.</p>
+<p>The pattern treats business services, and only those. Isolating them leaves other kinds behind: gateways that convert protocols, apply the security stack, and route requests; adapters that speak external protocols — a broker, a database, or a vendor API. The host that serves a user interface — a web application, a web server, a Node process — counts the same way, as a service. There are services and services — the pattern has no name for the second kind. Both need the same treatment: design, code, build, deploy, monitor, and maintain.</p>
+<p>Esquire, the framework this experiment runs on, was split into <strong>eight programs: three business services and five on staff</strong>. The first three are an entity service, a credentials-and-roles service, and an accounting service. The staff: an asynchronous IAM adapter (keeping the user directory in sync), an audit writer, a gateway, a tree cache, and the host that serves the administrative interface. The seams between services were designed first: typed events on a messaging bus, interfaces rather than reach-in calls, no shared tables.</p>
+<blockquote>
+ <p>The drawing shows two database instances. That is a deployment choice, not a design one. The pattern says each service should <em>"manage its own database"</em>. That is usually read as one database server per service. Strictly, it says: own the data. One service owns its tables, and nobody else touches them. Where those tables live — one database, a schema each, separate servers — is settled at deployment, by your DBA.</p>
+ <p>Separate a service's data physically, and you give up the foreign key, the join, one transaction across two tables. <em>"Distributed transactions are notoriously difficult to implement"</em>. The work does not disappear — it should move into your code, where you reinvent what the database already has.</p>
+</blockquote>
+<p>With redundancy the number of processes doubles: sixteen pods on Kubernetes — the shape the experiment ran. For a demo that is four nodes for the services, and at least one more for infrastructure (the database, broker, identity, and session store): <strong>five nodes in total</strong>.</p>
+<h2>What was merged, and what was not</h2>
+<p>Of the eight, two groups merge, and three programs stay as they are. That makes five.</p>
+<ul>
+ <li><strong>The gateway and the tree cache become one.</strong> One task: answer a tree read as fast as possible. These two are together: the gateway routes the request, and the cache answers it. Merging them removes the wire and the hop between them. The trade-off is that the gateway stops being a thin front door. A real one is never quite stateless anyway — it caches tokens and sessions — but with the tree inside, it warms up before it can serve.</li>
+ <li><strong>The entity service, the credentials service, and the IAM adapter become one.</strong> One task again: two business services working with entities, both wired to the same IAM adapter behind them. Merged, the adapter no longer needs its own process, and an in-process queue replaces the two wires.</li>
+ <li><strong>The accounting service stays its own program.</strong> It carries the business domain. Any other domain could stand in its place: the same slot, a different business. It has its own development cycle, release pipeline, and workload.</li>
+ <li><strong>The audit writer stays its own program.</strong> Its task is the durable record, it is off the request path, and it needs its own redundancy. Every service writes to it, so merging it means merging it into all of them: the end of the decomposition idea. It stays alone.</li>
+ <li><strong>The interface host stays its own program.</strong> Its task is serving the browser, and it runs on a different runtime: Node, where everything else is Java. Nothing crosses that line.</li>
+</ul>
+<p><strong>Aggregation is not "merge everything that compiles".</strong> Merge the services that share a job, and leave alone the ones where merging would cost more than it saves. Nothing prevents two unrelated services from sharing a program; it simply gains nothing, because no wire disappears between them.</p>
+<h2>The shape it lands on</h2>
+<p><strong>Five programs: the three business services merged into two, and three left on staff.</strong> The entity service and the credentials service in one, with the IAM adapter inside. The accounting service alone. On staff: the gateway with the tree cache, the audit writer, and the interface host. With redundancy, that is ten pods on three nodes, plus the one for infrastructure. <strong>Four nodes</strong>, against five for the unfolded classic shape.</p>
+<p>No service was rewritten to get from one column to the other. The compact shape has two wrappers, one per merged group. Each starts the parts it carries and owns the process. That is possible because a service's code ships with two entry points, or starting hooks: 1) for a standalone process, 2) for a wrapper. The wrapped services talk through a defined seam.</p>
+<blockquote>
+ <p>Each wrapper was written for one concrete grouping: merge these three, merge those two. The pattern behind them is the same in both: start the service's parts, the seam carries on inside the process, a message handler stays asynchronous. For an aggregation to be recognized as a deployment choice, the wrapper has to be generic: it takes its grouping from configuration, so that a new aggregation costs no coding effort. That is the finding this experiment leaves on the framework's backlog.</p>
+</blockquote>
+<p>Each service keeps its own codebase and its own tables. The change is that they are deployed together instead of alone.</p>
+<p><strong>Merging does not change the seam; it changes the transport under it.</strong> What goes away is a network hop and a second copy of the application runtime stack: the JVM, the drivers, the connection pools, the framework layers.</p>
+<h2>What the numbers say</h2>
+<p><strong>The lab.</strong> Every measurement below comes from a cluster built for it: the stack torn down, the volumes dropped, the database re-seeded, the identity realm re-imported, observability off, then five hundred users and five hundred accounts created across five nested offices, then one operation driven on its own. Each shape gets its own measurement, one after another. Everything here is the same except the shape: classic or compact.</p>
+<p><strong>The load.</strong> Eight callers, not a rate. Each runs on its own thread and works in step: send a request, wait for the answer, then send the next. Eight is enough to keep the stack busy and few enough that it is not yet at its limit. Requests per second is not a setting. It is the capacity of the stack: the maximum bandwidth a fixed pool of user connections can produce.</p>
+<p><strong>The plateau.</strong> One number is not from a single run. The first load is a warm-up and is ignored. Loads are repeated while the stack is still speeding up, and stop once the increase is too small to matter. The table records the average of all those loads.</p>
+<p>Three cases stand out:</p>
+<p><strong>Not folded.</strong> Accounting is the same program in both shapes. Nothing was merged there, and the difference in results is noise.</p>
+<p><strong>Folded, no hop removed.</strong> In compact, the entity service is a module, not a program. The gateway still calls it over the network. The results do not differ again — only noise.</p>
+<p><strong>Folded, hop removed.</strong> On the tree reads, the network call disappears completely. The gain was expected, but not this large. And this needs a closer look: under load, the system can measure the duration of every request step.</p>
+<p>What disappears is not just the wire, as was expected. The seam is not removed but moved into a single process, and everything the framework does around a REST call at both ends — serialize, send, parse, route, respond — goes away.</p>
+<p>What the fold cannot touch is the size of the answer. The root tree returns about a thousand nodes, whereas a customer's returns two. Building that answer takes time — the small read is much faster.</p>
+<p>In the experiment, aggregation cut the response time for a tree read — one call that returns an entire branch from the cache — by about half. It also allowed a smaller machine budget.</p>
+<h2>What makes it possible</h2>
+<p>Merging depends on conditions that fall into two groups: 1) requirements for the runtime environment, 2) requirements the modules being merged must meet.</p>
+<p>The environment side comes with any modern stack. The rest is how the modules are built.</p>
+<p><strong>What the environment must provide</strong></p>
+<ul>
+ <li>A process context is built from configuration; a program can run any declared module.</li>
+ <li>A program reads its composition at startup, so regrouping does not require a rebuild.</li>
+ <li>The platform decides how many programs run, and how callers find them.</li>
+</ul>
+<p><strong>What the modules must satisfy</strong></p>
+<ul>
+ <li>Ideally, the merging modules share a runtime stack. Bridging different runtimes is possible — embedded engines, native calls — but the bridge usually costs more than the savings from merging.</li>
+ <li>Process-level resources belong to the program and are shared among modules. Modules use only what they need.</li>
+ <li>Modules share the same patterns: how they start, how they are configured, how they connect.</li>
+ <li>Modules address each other by channel name. The message carrier, such as a broker or a queue within the process, is configured rather than hardcoded.</li>
+ <li>Modules are separate and self-sufficient. Each owns its data, and nothing reaches inside another.</li>
+</ul>
+<blockquote>
+ <p>That last requirement echoes an argument that has run before. Relational databases spent the 1970s learning to separate data properly — normalization — and a decade later began putting some of it back on purpose — denormalization.</p>
+ <p>Normal forms arrived in sequence, and Codd set them going: the relational model and first normal form in 1970, second and third in 1971, Boyce-Codd in 1974. Stricter forms followed later, from other hands. Denormalization followed too, and had a name by 1980, when Schkolnick and Sorenson published it as a design technique. Inmon states the main rule plainly: <em>"data should be firstly normalized as the design is being conceptualized and then denormalized in response to the performance requirements"</em>.</p>
+</blockquote>
+<h2>Where aggregation stops</h2>
+<p>A fold always takes something away in exchange. If anything below matters, stop:</p>
+<ul>
+ <li><strong>A module must scale alone.</strong> Then it needs its own program: every replica of a merged program runs all of its modules.</li>
+ <li><strong>A module must keep its own release pipeline.</strong> Releasing it means redeploying every program that includes it, and sometimes that is not allowed.</li>
+ <li><strong>A failure must not spread.</strong> When a single module fails, the entire process restarts: all modules go down.</li>
+ <li><strong>A program must stay stateless.</strong> Merge a cache into it, and it warms up before it can serve. Every replica carries its own state.</li>
+</ul>
+<p>Those stops are real, and for some systems they are decisive. But they are <strong>deployment trade-offs</strong>, and you should make them per environment rather than have them fixed in the architecture. The same code can run folded in one environment and unfolded in another. Nothing is migrated, and no codebase branch exists for "the small version".</p>
+<p><strong>Microservices is not a dogma.</strong> The claim here is narrower: if your services are part of one system, then how many processes they run in is decided at deployment.</p>
+<h2>What comes after decoupling</h2>
+<p>The procedure runs in order:</p>
+<ol>
+ <li><strong>Draw the system as a schematic.</strong> Each program is a block. Initially, each service is a program. Draw one box for each replica you plan to run. Each channel between blocks is a wire. The messaging bus is a wire that connects several blocks.</li>
+ <li><strong>Discard what cannot be merged.</strong> Two services on different runtimes cannot share a process. Any strict deployment requirement also stops merging: scaling, release pipeline, failure isolation, statelessness.</li>
+ <li><strong>Group by task.</strong> Each service performs a specific job in the system: representing a part of the business domain, responding to user requests, working with entities, maintaining a durable record. Services that share a job form one group; others do not, no matter how convenient the fold might be.</li>
+ <li><strong>Within a group, merge blocks to remove wires.</strong> Two blocks connected by a wire carrying only their own traffic: merge them, and the wire is gone.</li>
+ <li><strong>Measure the traffic on the wire.</strong> The benefit of merging is to remove connection overhead. Merge only the blocks connected by a high-traffic wire.</li>
+ <li><strong>Follow the wires to the third block.</strong> When two blocks connect to the same third block, merge all three, and two wires are gone.</li>
+</ol>
+<p>The result is a compromise — and it should be: the fewest blocks, with every remaining wire earning its place.</p>
+<p><strong>Decompose by design, then aggregate for efficiency.</strong></p>

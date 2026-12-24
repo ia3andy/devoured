@@ -1,0 +1,60 @@
+<p>Batch processing is now available in beta on AI Gateway for asynchronous text generation jobs like evaluations, classification, and bulk extraction. Batches are processed at each provider's discounted batch prices.</p>
+<ul>
+ <li><strong>Zero payload storage on Vercel:</strong> AI Gateway streams jobs straight to each provider's native batch API without storing prompts or responses.</li>
+ <li><strong>Drop-in SDKs and AI SDK:</strong> Point existing OpenAI Batch (for OpenAI models) or Anthropic Message Batches code at AI Gateway by changing <code>baseURL</code>, or run one AI SDK pipeline across all batch-capable models with webhooks.</li>
+ <li><strong>Unified spend and controls:</strong> Track batch usage alongside synchronous traffic at zero markup using your existing API key budgets, team-level BYOK, and regional inference where supported.</li>
+</ul>
+<h2>Get started</h2>
+<p>Submit a batch using the AI SDK, Anthropic Message Batches, or OpenAI Batch APIs with any batch-capable model. Batches finish within 24 hours:</p>
+<pre><code>import \{
+  experimental_startBatch as startBatch,
+  experimental_getBatchStatus as getBatchStatus,
+  experimental_getBatchResults as getBatchResults,
+} from 'ai';
+
+const batch = await startBatch(\{
+  requests: reviews.map((review) =&gt; (\{
+    id: review.id,
+    type: 'text',
+    model: 'anthropic/claude-opus-5.5',
+    instructions: 'Classify the sentiment as positive, negative, or neutral.',
+    prompt: review.text,
+  })),
+});
+
+// Store `batch`, then poll (or pass `webhookUrl` above) and read results later:
+const \{ status } = await getBatchStatus(\{ batch });
+if (status !== 'pending') \{
+  for await (const item of getBatchResults(\{ batch })) \{
+    if (item.status === 'succeeded' &amp;&amp; item.type === 'text') \{
+      console.log(item.id, item.text);
+    }
+  }
+}</code></pre>
+<p>Every request in a batch uses one model, and results may return out of order, so match outputs by <code>id</code> or <code>custom_id</code>.</p>
+<p>Because upstream providers store batch inputs and outputs until results are retrieved or expire (retention windows vary by provider), batch processing does not qualify for Zero Data Retention or Audited ZDR, and requests fail at submission if either setting is active.</p>
+<h2>Run batches from Vercel Workflows</h2>
+<p>Pair batch processing with Vercel Workflows to run durable multi-step pipelines without a polling loop. Create a Workflow SDK webhook with <code>createWebhook(\{ respondWith: 'manual' })</code>, pass <code>webhook.url</code> as <code>webhookUrl</code> to <code>startBatch</code>, and verify callbacks in a step with <code>verifyGatewayWebhook</code>:</p>
+<pre><code>import \{ verifyGatewayWebhook, type Experimental_BatchRequest as BatchRequest } from 'ai';
+import \{ createWebhook, type RequestWithResponse } from 'workflow';
+
+async function verifyCallback(request: RequestWithResponse, secret: string) \{
+  'use step';
+  const event = await verifyGatewayWebhook(\{ request, secret });
+  await request.respondWith(new Response(null, \{ status: 204 }));
+  return event;
+}
+
+export async function runBatchWorkflow(requests: BatchRequest[]) \{
+  'use workflow';
+
+  using webhook = createWebhook(\{ respondWith: 'manual' });
+  await webhook.getConflict();
+  const \{ batch, secret } = await submitBatch(requests, webhook.url, webhook.token);
+
+  for await (const request of webhook) \{
+    const event = await verifyCallback(request, secret);
+    if (event.type === 'batch.completed') return await fetchResults(batch);
+  }
+}</code></pre>
+<p>See the Vercel Workflow batch example for complete error handling and step definitions, or read the batch processing documentation for pricing, webhooks, and retrieving results in each format.</p>

@@ -1,0 +1,234 @@
+<p><strong>A stupidly fast language for building anything.</strong></p>
+<p><strong>Warning: Blood is early pre-alpha and will change a lot, with no backward compatibility before 1.0.</strong> The ownership checker has known gaps. The cryptography and TLS are unaudited. <strong>Do not use them in production.</strong></p>
+<p>Blood is a systems programming language. It compiles to native code and WebAssembly.</p>
+<ul>
+ <li><strong>Incremental checks.</strong> <code>blood check</code> reuses earlier results, and <code>blood test</code> skips tests whose results can't have changed. In Blood's own 3.6 million lines, checking a one-line change to a compiler function took about 0.2 seconds.</li>
+ <li><strong>Easy to test.</strong> Functions list the services they use, such as the file system or the clock, so tests can replace them. The compiler resolves service calls at compile time. 
+  <ul>
+   <li><strong>Property-based testing</strong> runs a test with generated input and shrinks failures to small examples.</li>
+   <li><strong>Model checking</strong> tests a condition in every reachable state of a finite model, using the <code>verify</code> library.</li>
+  </ul></li>
+ <li><strong>Memory safety.</strong> Blood checks ownership at compile time, with no garbage collector and no lifetime parameters.</li>
+ <li><strong>Structured concurrency.</strong> Tasks can race, run in parallel or have a time limit. A scope waits for all of its tasks before it returns.</li>
+ <li><strong>Compile-time code generation.</strong> <code>@derive</code> generates JSON, command-line and HTTP code.</li>
+ <li><strong>Batteries included.</strong> The repository includes libraries for native UI, SQL, HTTP and more.</li>
+ <li><strong>Small WebAssembly.</strong> Our benchmark module is 25% to 27% smaller than the Rust version after gzip compression.</li>
+</ul>
+<h2>Get started</h2>
+<p>Run these commands in a terminal:</p>
+<pre>curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh &amp;&amp;
+  sh install.sh
+export PATH="$HOME/.blood/bin:$PATH"
+
+blood new hello &amp;&amp; cd hello
+blood test
+blood run</pre>
+<p>Or paste this prompt into your coding agent:</p>
+<pre><code>Set up Blood from https://github.com/anomalyco/blood and read its skill.
+</code></pre>
+<table>
+ <thead>
+  <tr>
+   <th>Platform</th>
+   <th>Needs</th>
+  </tr>
+ </thead>
+ <tbody>
+  <tr>
+   <td>macOS 15+ on Apple Silicon</td>
+   <td>Xcode Command Line Tools</td>
+  </tr>
+  <tr>
+   <td>Linux x86-64</td>
+   <td>glibc 2.27+, Clang 16+, an Intel Haswell or AMD Zen CPU or newer</td>
+  </tr>
+  <tr>
+   <td>Linux arm64</td>
+   <td>glibc 2.27+, Clang 16+, an AWS Graviton2 or Raspberry Pi 5 CPU or newer</td>
+  </tr>
+  <tr>
+   <td>Windows 10/11 x86-64</td>
+   <td>Experimental, see the Windows guide</td>
+  </tr>
+ </tbody>
+</table>
+<p>To build for older CPUs, set <code>BLOOD_CPU=generic</code>. WebAssembly builds need <code>wasm-ld</code>. See <code>docs/targets.md</code> for all <code>--target</code> values.</p>
+<p>On macOS and Linux, <code>blood update</code> installs the latest release, and Blood downloads the compiler version a project pins if you don't have it. On Windows, run the installer again. Blood sends no usage data and never checks for updates by itself.</p>
+<h2>Examples</h2>
+<p>Paste an example at the end of <code>main.blood</code> in the <code>hello</code> project and run <code>blood test</code>.</p>
+<h3>Replace a service in a test</h3>
+<p><code>provide</code> gives <code>page_size</code> an in-memory file system for this test.</p>
+<pre>fn page_size() -&gt; u64 needs \{ std.sys.Fs } \{
+    let text = std.sys.Fs.read_text("page_size.txt") ?? ""
+    std.num.parse_u64(text.trim()) ?? 25
+}
+
+test "read the page size from a file" \{
+    provide \{ std.sys.MemFs } \{
+        std.sys.write_text("page_size.txt", "50\n")?
+        assert page_size() == 50
+    }
+}</pre>
+<h3>Find a pagination error</h3>
+<p>This property test fails because <code>page_count</code> rounds down when the last page is partly full.</p>
+<pre>fn page_count(rows: u64) -&gt; u64 \{ rows / 25 }
+
+test "all rows fit on the pages" (seed: u64, mut random: std.Tape) \{
+    let rows = random.pick(1000)
+    assert page_count(rows) * 25 &gt;= rows
+}</pre>
+<p>With seed 0, <code>blood test</code> shrinks the input from 535 rows to 1 row. Running the printed <code>--replay</code> command shows <code>assertion_failed: 0 &lt; 1</code>.</p>
+<h3>Race two requests</h3>
+<p><code>race</code> takes the first result, cancels the other simulated request and waits for it to stop.</p>
+<pre>test "the faster replica responds first" \{
+    provide \{ std.tasks.Tasks.Deterministic } \{
+        let source = race \{
+            \{ std.tasks.sleep(std.time.millis(40))?; "primary" },
+            \{ std.tasks.sleep(std.time.millis(10))?; "replica" },
+        }
+        assert source == "replica"
+    }
+}</pre>
+<h2>Batteries included</h2>
+<p>Blood has its own libraries for native UI, databases, networking, data formats, compression and more. They live in the same repository as the compiler.</p>
+<h3>Native apps</h3>
+<p>The <code>ui</code> library draws native windows on the GPU and includes controls, layout, text and animation.</p>
+<p>This code draws the switches and the button, and handles their clicks. The whole app is 64 lines.</p>
+<pre>v.col("card", ui.Box \{ style: card }) \{ mut v =&gt;
+    for i in 0..4u64 \{
+        if i &gt; 0 \{ ui.kit.divider_h(mut v, "d$\{i}", .Dark) }
+        ui.kit.switch(mut v, ITEMS[i], ITEMS[i], s.done[i], .Toggle(i), .Dark)
+    }
+}
+ui.kit.button(mut v, "publish", label, btn, .Dark, .Publish)</pre>
+<pre>fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds&lt;Msg&gt;) -&gt; ui.Cmds&lt;Msg&gt; \{
+    match msg \{
+        .Toggle(i) =&gt; \{ s.done[i] = !s.done[i]; s.published = false }
+        .Publish =&gt; s.published = true
+    }
+    move cmds
+}</pre>
+<p>To run the app:</p>
+<pre>git clone https://github.com/anomalyco/blood &amp;&amp; cd blood
+blood run ui.checklist.main</pre>
+<p>On macOS, <code>ui</code> needs Xcode Command Line Tools 16.3 or newer. On Linux, it needs Clang 19 or newer, a Vulkan driver, <code>wgpu-native</code> v29 in <code>/usr/local</code>, and the development packages for Wayland, XCB, xkbcommon, FreeType, HarfBuzz and Fontconfig. Browser apps use the separate <code>ui.web</code> package.</p>
+<h3>SQL</h3>
+<p><code>sql</code> maps query results to structs. This example uses <code>bsqlite</code>, a SQLite implementation written in Blood. There is also a PostgreSQL client. To use it in a project, add the packages <code>sql</code> and <code>sql.sqlite</code>.</p>
+<pre>@derive(sql.Row)
+struct Order \{ customer: str, total: i64 }
+
+test "find orders over 100" \{
+    provide \{ std.sys.Clock.Live, sql.sqlite.Memory } \{
+        sql.exec_script("CREATE TABLE orders(customer TEXT, total INTEGER)")?
+        let _ = sql.exec(
+            "INSERT INTO orders(customer, total) VALUES(?, ?), (?, ?)",
+            [sql.text("Acme"), sql.int(45), sql.text("Beacon"), sql.int(180)],
+        )?
+        let query = "SELECT customer, total FROM orders WHERE total &gt; ?"
+        let rows = sql.query_as&lt;Order&gt;(query, [sql.int(100)])?
+        assert rows.len() == 1 &amp;&amp; rows[0].customer == "Beacon"
+    }
+}</pre>
+<h3>HTTP and JSON</h3>
+<p><code>@derive(http.Api)</code> generates a router and a client from one definition. The test calls the API without opening a socket. This example needs the <code>http</code> package.</p>
+<pre>@derive(std.Json, Eq, Show)
+struct User \{ id: i64, name: str }
+
+@derive(http.Api)
+service Users \{
+    @http.get(path: "/users/\{id}")
+    fn get(id: i64) -&gt; User
+}
+
+layer UsersLive: Users \{
+    fn get(id: i64) -&gt; User \{ User \{ id, name: "Ada" } }
+}
+
+test "get a user" \{
+    provide \{ UsersLive, Users.Http.App, http.Call.Loopback } \{
+        assert Users.Http.Client \{ base: "http://local" }.get(42)?.name == "Ada"
+    }
+}</pre>
+<h3>More libraries</h3>
+<table>
+ <thead>
+  <tr>
+   <th>Area</th>
+   <th>Packages</th>
+  </tr>
+ </thead>
+ <tbody>
+  <tr>
+   <td>Apps and terminals</td>
+   <td><code>ui</code>, <code>tui</code>, <code>terminal</code>, <code>vt</code>, <code>motion</code></td>
+  </tr>
+  <tr>
+   <td>Databases</td>
+   <td><code>sql</code>, <code>bsqlite</code>, <code>pg</code>, <code>redis</code>, <code>kv</code></td>
+  </tr>
+  <tr>
+   <td>Networking and monitoring</td>
+   <td><code>http</code>, <code>grpc</code>, <code>jsonrpc</code>, <code>otel</code>, <code>metrics</code></td>
+  </tr>
+  <tr>
+   <td>Data formats</td>
+   <td><code>toml</code>, <code>yaml</code>, <code>csv</code>, <code>cbor</code>, <code>msgpack</code>, <code>proto</code>, <code>md</code></td>
+  </tr>
+  <tr>
+   <td>Compression and archives</td>
+   <td><code>std.compress</code> (deflate, gzip, zstd), <code>lz4</code>, <code>xz</code>, <code>snappy</code>, <code>zip</code>, <code>tar</code></td>
+  </tr>
+  <tr>
+   <td>Text</td>
+   <td><code>regex</code>, <code>diff</code>, <code>fuzzy</code>, <code>syntax</code></td>
+  </tr>
+  <tr>
+   <td>Images, audio and math</td>
+   <td><code>image</code>, <code>audio</code>, <code>color</code>, <code>math</code></td>
+  </tr>
+ </tbody>
+</table>
+<h3>Tools</h3>
+<p>The <code>blood</code> command builds, checks, lints, tests, benchmarks and profiles code. It also manages packages and includes a language server.</p>
+<h2>Repository</h2>
+<table>
+ <thead>
+  <tr>
+   <th>Directory</th>
+   <th>Contents</th>
+  </tr>
+ </thead>
+ <tbody>
+  <tr>
+   <td><code>examples/</code></td>
+   <td>Small programs</td>
+  </tr>
+  <tr>
+   <td><code>apps/</code></td>
+   <td>Applications including <code>bgrep</code>, <code>bfd</code> and <code>bjq</code></td>
+  </tr>
+  <tr>
+   <td><code>std/</code></td>
+   <td>Standard library</td>
+  </tr>
+  <tr>
+   <td><code>pkg/</code></td>
+   <td>First-party packages</td>
+  </tr>
+  <tr>
+   <td><code>compiler/</code></td>
+   <td>Self-hosting compiler</td>
+  </tr>
+  <tr>
+   <td><code>bench/wasm/</code></td>
+   <td>WebAssembly benchmarks</td>
+  </tr>
+  <tr>
+   <td><code>skills/blood/</code></td>
+   <td>Instructions for coding agents</td>
+  </tr>
+ </tbody>
+</table>
+<h2>Issues and license</h2>
+<p>Bug reports and ideas are welcome in issues. We're not taking outside pull requests. Report security problems privately.</p>
+<p>Blood is MIT licensed.</p>
