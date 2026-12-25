@@ -1,0 +1,110 @@
+<h1>How we moved from AWS to Hetzner in three weeks</h1>
+<p>We decided on 12 November 2026 to leave AWS and switched to rented servers at Hetzner on 4 December. In October our production account at AWS came to $15,427. On Hetzner we estimate about $2,540 a month. In return we now look after the database and the disks ourselves, and it is up to us to keep everything running when a server breaks.</p>
+<h2>What we run</h2>
+<p>Eaternity calculates the climate footprint of food for canteens and caterers. The platform behind it is called EOS. Its programs receive the requests and do the calculations. They need three things to work with: a database (PostgreSQL), a queue that hands out the work (RabbitMQ) and a cache that keeps finished results (ClickHouse). Kubernetes decides which program runs on which server. On 17 November EOS ran 5.1 million calculations.</p>
+<h2>Why we left</h2>
+<p>We had already done the usual things to save money. 79% of our computing power was spare capacity, which AWS sells for less and can take back at any time. A newer version of Python, which uses several processor cores at once, saved about $4,000 a month. Committing to AWS for longer and some cleanup would have taken off another 18%.</p>
+<p>The database cost almost as much as all our computing. We paid for 6,000 GB of storage and a standby copy in a second data center. 2,800 GB were reported as used. When we later copied the data out, it was about 308 GB. Most of the rest was space that old versions of our data had left behind. That waste was ours, and we could have cleaned it up on AWS too.</p>
+<p>One job sets our peak. Every evening it recalculates the stored results for all customers. Over 30 days we used about 320 processor cores on average. For that job AWS added servers automatically, up to 1,720 cores on 109 servers. We pick the hour it runs.</p>
+<h2>The plan</h2>
+<p>We kept Kubernetes. EOS already ran on it at AWS, and it also starts and stops our calculation programs as the load changes.</p>
+<p>Environmental impact also counted, because our customers pay us to measure theirs. Hetzner has run its German data centers on renewable electricity since 2008, backed by hydropower certificates.</p>
+<h2>How we prepared</h2>
+<p>We used the method that had worked for our last migration in 2024. We sent copies of real requests to the new system, compared its answers with the ones from AWS, and wrote every finding into a log. The programs were the same on both sides, so any difference had to come from the new servers.</p>
+<p>We also counted on AI coding agents. They wrote a large part of the code that sets up the servers and moves the data. One engineer made 534 of the 560 changes to that code between 1 November and 4 December. A second engineer reviewed the setup of the new servers.</p>
+<p>An agent that could read the logs, the running system and the database, but not change them, also answered questions as they came up. That let us build far fewer dashboards beforehand.</p>
+<h2>Three weeks</h2>
+<p>The server we rent most is Hetzner's EX44, with 64 GB of memory and two 512 GB drives. It costs about $68 a month and is often sold out. A small script watched availability and ordered 11 servers in one week as stock appeared.</p>
+<p>On 30 November we replayed 4 hours 20 minutes of real traffic. All 199,964 requests were answered without an error, and 97% of the CO2 results were identical.</p>
+<p>The next test, on 2 December, failed on speed. 99.95% of the results were identical, but one kind of request took up to twice as long as on AWS. We fixed it on 3 December and replayed five hours the same afternoon, then a longer run overnight next to the recalculation job. Together that was 534,043 requests without an error. They took 48% of the time that AWS had needed in the afternoon, and 71% overnight.</p>
+<p>At noon on Friday 4 December, a week ahead of plan, the engineer who led the move decided to go. By then we had also cut the power of a database server three times and made the queue move to another server, both while replayed traffic was running.</p>
+<h2>The cutover</h2>
+<p>EOS was down for about eleven minutes. Everything slow happened before that, while AWS kept serving. We had rehearsed the database move twice with production data and once for real, on our test system.</p>
+<table>
+ <thead>
+  <tr>
+   <th>Time (UTC)</th>
+   <th>What we did</th>
+   <th>Why</th>
+  </tr>
+ </thead>
+ <tbody>
+  <tr>
+   <td>Before</td>
+   <td><strong>1. Freeze.</strong> Nobody releases a new version or changes the structure of the database.</td>
+   <td>The copy follows changes to the data, not to the structure.</td>
+  </tr>
+  <tr>
+   <td>Before</td>
+   <td><strong>2. Copy the database.</strong> We set a bookmark and copied everything as it was at that moment. This took three hours.</td>
+   <td>The slow part is done before customers notice anything.</td>
+  </tr>
+  <tr>
+   <td>Before</td>
+   <td><strong>3. Catch up.</strong> Hetzner applied every change made on AWS since the bookmark.</td>
+   <td>Customers kept working during the copy.</td>
+  </tr>
+  <tr>
+   <td>Before</td>
+   <td><strong>4. Copy the cache.</strong> It went over piece by piece. Later passes copied only what had changed.</td>
+   <td>A missing result is simply calculated again, so we did not have to wait for the last pass.</td>
+  </tr>
+  <tr>
+   <td>16:16</td>
+   <td><strong>5. Stop everything that writes.</strong> First the scheduled jobs, then the dashboard, then the entrance for requests, then the calculations.</td>
+   <td>Nothing may change on AWS any more. From here EOS is down.</td>
+  </tr>
+  <tr>
+   <td>16:16 to 16:21</td>
+   <td><strong>6. Check three things.</strong> Has Hetzner received the last change from AWS? Has nothing changed for 15 seconds? Is no program still connected to the old database?</td>
+   <td>Otherwise the last changes could be lost and nobody would notice.</td>
+  </tr>
+  <tr>
+   <td>16:21</td>
+   <td><strong>7. Separate the databases.</strong> We ended the copying and set the counters that number new entries. The copy does not bring those along.</td>
+   <td>From here the new database works on its own. A second attempt would have meant copying everything again.</td>
+  </tr>
+  <tr>
+   <td>16:21 to 16:27</td>
+   <td><strong>8. Test first.</strong> We sent our own requests to the new servers while customers were still directed to AWS.</td>
+   <td>We wanted to find a mistake before customers do.</td>
+  </tr>
+  <tr>
+   <td>16:27</td>
+   <td><strong>9. Switch.</strong> Our customers reach us through Cloudflare. There we changed the target from AWS to Hetzner.</td>
+   <td>Our addresses stayed the same, so customers had nothing to change and nothing to wait for.</td>
+  </tr>
+ </tbody>
+</table>
+<h3>How we copied the database</h3>
+<p>A copy that takes hours is out of date before it is finished. Steps 2 and 3 solve this with a bookmark.</p>
+<p>PostgreSQL can copy and catch up by itself. Our first test worked that way and took 5.9 hours for the test database, about one of them because the connection between the two sides was too slow. PostgreSQL copies each table in a single stream and updates its index after every row.</p>
+<p>So we made the copy ourselves, in about 90 parts, and built the indexes at the end. The same database then took 46 minutes. Only the catching up was left to PostgreSQL.</p>
+<p>The difficult part is the handover between the two. PostgreSQL has to start catching up exactly at the bookmark. If it starts too early, old changes arrive twice. If it starts too late, changes are lost without an error message. That is why we set the bookmark first and copied exactly that state.</p>
+<h2>What broke, and how we fixed it</h2>
+<ul>
+ <li><strong>The test system had no database for 5 minutes 20 seconds.</strong> We only wanted to add one server. But the ready-made module that sets up our servers also took both database servers off the private network, because it removes every server it does not know. The preview of the change does not show that step. We now use a corrected version and sent the fix to its authors.</li>
+ <li><strong>Every open connection was cut five minutes after we added a server.</strong> Hetzner's load balancer spreads the requests over our servers. When its list of servers changes, it cuts the open connections. Now only four servers that always stay are on that list. The servers that do the calculations, which we add more often, are not.</li>
+ <li><strong>A database server came up without network.</strong> Its network card got a new name between the installation and the first start, so the settings no longer matched. The installer now finds the card by its hardware address, which does not change.</li>
+ <li><strong>A disk check on the database servers had never run.</strong> It looked for an older type of drive that these servers do not have. We now read the health data of the drives directly.</li>
+</ul>
+<p>Two problems took more work.</p>
+<p><strong>The slow request.</strong> The request that failed the test of 2 December asked the database about 800 questions, one after the other. The database itself needed only 0.025 milliseconds per question, but each trip there and back took 0.5. Half of the trips did nothing but reset the connection. Power saving made it worse: after a short pause a processor first has to wake up. We switched power saving off, which fixed most of that, and cut the number of trips. This request is now 15 times faster than on AWS.</p>
+<p><strong>The first night.</strong> The nightly recalculation pushed the cache to its limit of 8 processor cores. We raised the limit to 14 cores the same night. Four days later we found the cause. With the move we had also installed a newer version of the cache software. It keeps statistics about all stored data, and every query loads them first while others have to wait. The version on AWS did not do that. On Hetzner we did 1.56 times the calculations but used 4.4 times the processor time. On 8 December we switched the statistics off for queries.</p>
+<h2>Is it more secure?</h2>
+<p>In some places yes. In others we now do ourselves what AWS did for us.</p>
+<p><strong>Fewer open doors.</strong> On AWS, the control interface of our platform could be reached from the internet, behind the AWS login. The account that installs new versions was allowed to change everything. Now the control interfaces of the platform and of the database servers cannot be reached from the internet. The way in is a small gateway server that passes a connection on and can do nothing else. The account that installs a new version can change only its own application.</p>
+<p><strong>Encryption is our job now.</strong> The database accepts only encrypted connections. Its disks are encrypted, so a drive that Hetzner swaps out gives nothing away. Database backups are encrypted before the upload. So is the file in which our setup tool keeps track of the servers, because it contains passwords and keys. None of this helps against someone who is already on a running server.</p>
+<p><strong>More to keep up with.</strong> AWS installed the security updates for the database and for the core of Kubernetes. Now we have to notice a new version, test it on our test system and install it ourselves.</p>
+<h2>What we signed up for</h2>
+<p><strong>Disks wear out.</strong> On AWS that was not our problem. Now it is, and the operating system does not tell us on its own when a disk is dying. So every server measures the health, temperature and wear of its disks. If something is wrong, we get a message in Slack, where someone looks every day.</p>
+<p>On 26 November we asked Hetzner to replace a disk for the first time. It had passed 100% of its planned lifetime and reported a critical warning. Support declined: a worn disk is out of warranty, but it is not defective. Used disks also arrive with the errors that were counted at the previous customer. Our alarm counts only new ones.</p>
+<p><strong>The second database is a moment behind.</strong> The database runs on two servers in different buildings of one location. If the first one fails, the second takes over. On AWS every change was saved in both places before it counted as done. Now the second server follows a moment later, so a failure can lose the last few changes. To wait for both safely we would need a third server for about $580 a month. We did not buy it. In a test the second server took over after 27 seconds, and no confirmed change was lost. We have not tested that under production load.</p>
+<p><strong>Less room at the peak.</strong> On AWS we could run about 1,600 calculations at the same time. On Hetzner it is 640. The nightly job takes longer: in the test of 2 December about 12 hours instead of 8.5.</p>
+<p><strong>No second location.</strong> On AWS the data was stored separately from the servers. If a server died, another one picked up its data within minutes. On Hetzner the data sits on the disks inside one server. Two disks with the same content help when one disk dies, but not when the whole server does. So the cache now runs on two servers. Database backups go to Hetzner storage in another region, and a monthly copy goes to Cloudflare. On our test system we restored both database servers from a backup in 41 minutes. There is no second location that could take over. If the data center burns, we restore onto servers we first have to order.</p>
+<p><strong>Our own time.</strong> Our guess is that running all this ourselves takes an engineer one to one and a half days a week. We expect it to become less and less, because AI agents already write much of the code and read the logs for us. We will know more after the first big updates of the database and of Kubernetes.</p>
+<p>We think the trade will be worth it for us. We can deal with being down 0.1% of the time, about 45 minutes a month. Our peak is one job, and we choose when it runs. A company whose peak comes from its customers would have to buy servers for that peak.</p>
+<h2>The bill</h2>
+<p>That is 84% less. The Hetzner side is an estimate. The December invoices arrive in January, but they also contain setup fees and other systems we run at Hetzner.</p>
+<p>Whether the extra work eats the saving will take a year to answer. We will write again when we have that answer.</p>
+<p>We would like to hear what you think. Would you have made the same trade? And what do you think our next big move will be?</p>

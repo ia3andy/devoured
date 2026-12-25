@@ -1,0 +1,80 @@
+<h1>Fire-Flyer File System (3FS)</h1>
+<p>Compared with <code>main</code>, this <code>vnext</code> branch adds <strong>erasure coding (EC)</strong> support and a dedicated <strong>KVCache client</strong>. Whereas KVCache was previously stored as regular files, the new client accesses the storage service directly via its chunk API.</p>
+<p>The Fire-Flyer File System (3FS) is a high-performance distributed file system designed to address the challenges of AI training and inference workloads. It leverages modern SSDs and RDMA networks to provide a shared storage layer that simplifies development of distributed applications. Key features and benefits of 3FS include:</p>
+<ul>
+ <li><strong>Performance and Usability</strong>
+  <ul>
+   <li><strong>Disaggregated Architecture</strong>: Combines the throughput of thousands of SSDs and the network bandwidth of hundreds of storage nodes, enabling applications to access storage resources in a locality-oblivious manner.</li>
+   <li><strong>Strong Consistency</strong>: Implements Chain Replication with Apportioned Queries (CRAQ) for strong consistency, making application code simple and easy to reason about.</li>
+   <li><strong>File Interfaces</strong>: Develops stateless metadata services backed by a transactional key-value store (e.g., FoundationDB). The file interface is well known and used everywhere. There is no need to learn a new storage API.</li>
+   <li><strong>High-Performance I/O Interfaces</strong>: Provides FUSE and USRBIO (user-space ring-based I/O) interfaces, as well as native filesystem and blob clients for applications that need direct access without a FUSE mount.</li>
+  </ul></li>
+ <li><strong>Diverse Workloads</strong>
+  <ul>
+   <li><strong>Data Preparation</strong>: Organizes outputs of data analytics pipelines into hierarchical directory structures and manages a large volume of intermediate outputs efficiently.</li>
+   <li><strong>Dataloaders</strong>: Eliminates the need for prefetching or shuffling datasets by enabling random access to training samples across compute nodes.</li>
+   <li><strong>Checkpointing</strong>: Supports high-throughput parallel checkpointing for large-scale training.</li>
+   <li><strong>KVCache for Inference</strong>: Provides a cost-effective alternative to DRAM-based caching, offering high throughput and significantly larger capacity.</li>
+  </ul></li>
+</ul>
+<h2>Documentation</h2>
+<ul>
+ <li>3FS Paper (PDF)</li>
+ <li>Native Filesystem Client</li>
+ <li>Python USRBIO and FUSE I/O Bindings</li>
+ <li>KVCache Client SDK</li>
+ <li>Blob KV Client</li>
+ <li>Chunk Engine</li>
+ <li>WebUI</li>
+ <li>Trash CLI and hf3fs_cli Utilities</li>
+ <li>Data Placement</li>
+ <li>Running 3FS Containers</li>
+</ul>
+<p>Additional component documentation can be found under <code>src/</code>.</p>
+<h2>Performance</h2>
+<h3>1. Cluster-scale bandwidth</h3>
+<p>The following figure shows the cluster-wide read and write bandwidth over one day on a 240-node production 3FS cluster while post-training and evaluation jobs run concurrently. Each storage node is equipped with a 96-core CPU, 12×96GB DDR5 6400 MHz RAM, 20×30.72TB PCIe 5.0×4 SSDs, and 2×400Gbps RDMA NICs. Aggregate read bandwidth averages 0.96 TiB/s and peaks at 4.67 TiB/s, while aggregate write bandwidth averages 0.25 TiB/s and peaks at 3.23 TiB/s; every 20 minutes, write bandwidth bursts to around 3 TiB/s for about 6 seconds during checkpoint writes.</p>
+<p>To benchmark a 3FS mount with fio, see the USRBIO fio engine.</p>
+<h3>2. KVCache</h3>
+<p>KVCache is a technique used to optimize the LLM inference process. It avoids redundant computations by caching the key and value vectors of previous tokens in the decoder layers.</p>
+<p>In our production LLM serving deployment, a dedicated 300-node 3FS instance stores ~100 PiB of KVCache. Over one day, it sustains an average aggregate read bandwidth of 6.3 TiB/s (peaking at 10.8 TiB/s) and an average write bandwidth of 530 GiB/s (peaking at 858 GiB/s) with a 14.7 ms median read latency per request. The large dedicated capacity maintains high KVCache hit rates (averaging ~95.0% for DeepSeek-V4-Flash and 97.6% for DeepSeek-V4-Pro) and day-level TTLs (at least 2.7 days for API and 7.7 days for chatbot) across a full week.</p>
+<h2>Check out source code</h2>
+<p>After cloning the repository, check out the submodules:</p>
+<pre><code>git submodule update --init --recursive</code></pre>
+<h2>Install dependencies</h2>
+<p>Target hosts require SSE4.2 and AVX2 on x86_64, or ARMv8-A with LSE on ARM64.</p>
+<h3>Docker build environment (recommended)</h3>
+<p>The repository includes a reproducible Ubuntu 24.04 build environment in <code>docker/Dockerfile.build-env</code>. It provides clang-18/lld-18, CMake, Ninja, Meson, Rust 1.100.1, <code>uv</code>, <code>nasm</code>, and the system libraries required by 3FS and its third-party dependencies.</p>
+<pre><code>docker build -f docker/Dockerfile.build-env -t 3fs-build-env:dev docker
+docker run --rm -it -v "$PWD":/workspace -w /workspace 3fs-build-env:dev bash</code></pre>
+<h3>Native prerequisites (Ubuntu 24.04)</h3>
+<p>To build outside Docker, install the packages listed in <code>docker/Dockerfile.build-env</code> (or equivalents for your distribution). Key requirements:</p>
+<ul>
+ <li>Clang/LLVM 18</li>
+ <li>CMake 3.25+, Ninja or Unix Makefiles, Meson, <code>make</code>, autotools, pkg-config, Git, <code>python3-dev</code>, and <code>nasm</code></li>
+ <li>Rust 1.95+</li>
+ <li>System libraries (Boost, gflags, and glog are built from source by CMake)</li>
+</ul>
+<h2>Build 3FS</h2>
+<p>For a full <code>RelWithDebInfo</code> build with tests enabled and 8 parallel jobs, plan for roughly <strong>32 GiB of RAM and 60 GiB of free disk space</strong>.</p>
+<pre><code>jobs=8
+cmake -S . -B build \
+      -DCMAKE_CXX_COMPILER=clang++-18 -DCMAKE_C_COMPILER=clang-18 \
+      -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+      -DHF3FS_DEPENDENCY_BUILD_JOBS="$jobs" \
+      -DHF3FS_SHUFFLE_METHOD=g++10
+cmake --build build -j "$jobs"</code></pre>
+<h3>CMake options</h3>
+<p><code>cmake/Options.cmake</code> defines all project options (pass as <code>-DNAME=value</code> at configure time).</p>
+<h2>Configuration and deployment</h2>
+<ul>
+ <li>Filesystem demo</li>
+ <li>KVCache demo</li>
+ <li>Docker and Docker Compose</li>
+ <li>systemd deployment</li>
+ <li>Grafana dashboards</li>
+</ul>
+<h2>Report issues</h2>
+<p>Please use the repository issue tracker to report bugs.</p>
+<h2>License</h2>
+<p>3FS is released under the MIT License.</p>
