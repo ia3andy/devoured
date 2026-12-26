@@ -1,0 +1,69 @@
+<h1>I Never Thought to Call an MCP Server From My Own Code</h1>
+<p>It takes a plain POST, so your backend can use it too. Here's the fetch call, the servers it won't work on, and what to lock down first.</p>
+<p>I was looking at a code sample for VitalWall, my live wall product, and one line stopped me. It showed a server posting a cleared payment to a wall, and the URL in the <code>fetch</code> was the MCP endpoint.</p>
+<p>Using the MCP URL in the code itself is just something I never considered. I have MCP servers on BlackOps and on VitalWall, and in my head those URLs belonged to agents. You give one to Claude, Claude gets some tools, and that's the end of it.</p>
+<p>An MCP server on the web takes a plain POST with some JSON in it. Any backend can send that, with no SDK and no model involved.</p>
+<h2>What the call looks like</h2>
+<p>Start by asking the server what it can do. This is the test from VitalWall's MCP docs:</p>
+<pre><code>curl -s https://vitalwall.com/mcp \
+  -H "Authorization: Bearer YOUR_VITALWALL_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '\{"jsonrpc":"2.0","id":1,"method":"tools/list"}'</code></pre>
+<p>You get back every tool with its name, a description and a schema for its inputs. So the reference comes straight from the server you're about to call.</p>
+<p>Calling a tool is the same POST with a different method. Here's a small helper in TypeScript, on Node 18 or newer:</p>
+<pre><code>async function callTool(name: string, args: Record&lt;string, unknown&gt;) \{
+  const res = await fetch('https://vitalwall.com/mcp', \{
+    method: 'POST',
+    headers: \{
+      Authorization: `Bearer $\{process.env.VITALWALL_TOKEN}`,
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream',
+    },
+    body: JSON.stringify(\{
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: \{ name, arguments: args },
+    }),
+    signal: AbortSignal.timeout(5000),
+  });
+  if (!res.ok) throw new Error(`MCP call failed: HTTP $\{res.status}`);
+  const \{ result, error } = await res.json();
+  if (error) throw new Error(error.message);
+  if (result.isError) throw new Error(result.content[0].text);
+  return result;
+}</code></pre>
+<p>And this is the payment:</p>
+<pre><code>await callTool('post_item', \{
+  wall_id: process.env.WALL_ID,
+  content: 'Payment cleared: $129.00',
+});</code></pre>
+<p><code>post_item</code> is the tool, and <code>wall_id</code> and <code>content</code> are the two arguments it requires. The token stays in the server's environment and never gets near the page.</p>
+<p>The <code>isError</code> line is easy to miss. A tool can fail and still hand you an HTTP 200. Send a wrong wall ID, or a token without the right scope, and you get a normal response with <code>isError: true</code> inside it. MCP does that on purpose so a model can read the message and try again. If your code only checks <code>res.ok</code>, the post fails and your logs say it went fine.</p>
+<h2>When I'd use it</h2>
+<p>I'd use it when there's nothing to decide. A payment cleared, so post it. Put an agent in the middle and you've added a model call, a wait and a chance it picks the wrong tool, all to run a line you already knew you wanted.</p>
+<p>The agent still gets the same tool. Ask Claude to put a note on the wall and it goes through <code>post_item</code>. Your payment webhook goes through that same <code>post_item</code>.</p>
+<p><em>Same endpoint and same tool, whether an agent or your own code makes the call.</em></p>
+<p>If a product has a real REST API that does what you need, use that. This is for when the MCP server exists and the REST API doesn't, or it's missing the one thing you want.</p>
+<p>It works from the other side too. If you built an MCP server for agents, you've probably already done the sign-in, the input checks and the list of everything it can do. That's most of an API, and it's sitting there.</p>
+<h2>One POST won't work on every server</h2>
+<p>VitalWall's server keeps no sessions and answers in plain JSON, so that function covers it. Other servers are pickier, and it depends on which version of the MCP spec they follow.</p>
+<ul>
+ <li><strong>2025-11-25 and older:</strong> The spec wants an <code>initialize</code> request first, then an <code>initialized</code> notification. The server can give you a session ID during that handshake and turn away any call that doesn't send it back.</li>
+ <li><strong>2026-07-28:</strong> The handshake and the sessions are gone, and every call stands on its own. That's great for server code, but each call has to carry <code>MCP-Protocol-Version</code>, <code>Mcp-Method</code> and <code>Mcp-Name</code> headers, plus the version and client capabilities in a <code>_meta</code> block in the body. VitalWall is still on the older versions, so leave those off there.</li>
+</ul>
+<p>On both, the server picks whether to answer in JSON or as an event stream, which is why the <code>Accept</code> header lists the two. The function above only reads JSON. If <code>res.json()</code> chokes on something that starts with <code>data:</code>, the server sent a stream.</p>
+<p>Once you're dealing with sessions or streams, use the official TypeScript SDK and let it handle them.</p>
+<p>Check the sign-in before any of this. Some MCP servers only take OAuth, and a cron job can't click Allow. You want one that gives you an API token.</p>
+<h2>What to lock down first</h2>
+<p>The next thing I asked was what I wasn't thinking of on security. This is the list I'd go through before it runs in production, whether you're calling someone else's server or running your own.</p>
+<ul>
+ <li><strong>An agent might read what you post.</strong> Text your server sends through a tool today can land in some agent's context tomorrow, and text can carry instructions. Build the message from fields you control, like the amount and an order number, and leave out anything a customer typed. If you run the server, tell the agent which parts came from outside.</li>
+ <li><strong>Give each job its own token.</strong> Pick the smallest scope that works, so you can kill one token without breaking everything else. VitalWall splits scopes into Read Walls, Write Items and Manage Walls. A payment server needs Write Items and nothing else.</li>
+ <li><strong>Check permission on every call.</strong> This one is for the server side. Look at the scope and at who owns the wall (or the record, or whatever it is) each time a tool runs. Checking once when a client connects won't cover you, and on the newest spec there's no session to hang that check on.</li>
+ <li><strong>Retries can run the tool twice.</strong> If the call worked and the response got lost, your retry does it again. The <code>id</code> in the JSON won't save you, because all it does is match a response to its request. The tool needs its own argument for a unique ID, and it has to ignore repeats. If it doesn't have one, leave the automatic retry off.</li>
+ <li><strong>Tool names can't change quietly anymore.</strong> An agent reads the tool list and works with whatever is there. Code with a tool name typed into it breaks the day somebody renames it.</li>
+</ul>
+<h2>Try it on a tool you already use</h2>
+<p>Take an MCP server you already have a token for and run <code>tools/list</code> against it. Then look for a tool you keep asking an agent to run with the same arguments every time. That one can be a function call.</p>
+<p>If you want to see the payment version, VitalWall has a backend events demo where you press a button and a server posts to a wall, and a walkthrough that covers making the write-only token.</p>

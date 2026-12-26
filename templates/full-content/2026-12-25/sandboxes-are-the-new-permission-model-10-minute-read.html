@@ -1,0 +1,95 @@
+<h2>Sandboxes Are the New Permission Model</h2>
+<p>Back in February I wrote about sandboxing OpenClaw with nono. I ran a few harmless commands against my own VM, watched the agent list my home directory and read <code>/etc/passwd</code> without blinking, then watched the kernel say no once nono was in front of it.</p>
+<p>That post changed how I think about sandboxes. I used to treat them as hardening, the thing you add once the agent works. Now I think the sandbox is the permission model. Prompts, tool descriptions, and approval dialogs all help, but what actually limits an agent is what its runtime can reach.</p>
+<p>This is the last part of the series, so I want to do more than repeat that opinion. I wanted a way to check a sandbox instead of trusting its marketing page, so I built one and ran it against a few setups. Some of the results were not what the word “container” suggests.</p>
+<h2>The old permission model doesn’t fit</h2>
+<p>Traditional permissions assume the principal is a person or a service with predictable intent. An agent is neither. It acts on your behalf, with your credentials, while reading content written by strangers: web pages, issues, pull request comments, tool results, and artifacts from other agents.</p>
+<p>The clearest framing I know is Simon Willison’s lethal trifecta. If an agent has:</p>
+<ol>
+ <li>access to private data,</li>
+ <li>exposure to untrusted content, and</li>
+ <li>a way to communicate externally,</li>
+</ol>
+<p>then a prompt injection can turn it into an exfiltration tool. A better system prompt won’t save you, because the attack arrives as data the agent has to read to do its job.</p>
+<p>I kept running into this while writing the series. Tool results are untrusted input. So are artifacts from a remote agent, and the issues and dependencies a coding agent reads. Every time, I ended up at the same answer: take away one leg of the trifecta, and enforce it somewhere below the agent.</p>
+<h2>What I look at in a sandbox</h2>
+<p>When I evaluate an agent runtime, I ask four questions:</p>
+<table>
+ <thead>
+  <tr>
+   <th>Boundary</th>
+   <th>The question</th>
+   <th>What good looks like</th>
+  </tr>
+ </thead>
+ <tbody>
+  <tr>
+   <td>Filesystem</td>
+   <td>What can the agent read and write?</td>
+   <td>The workspace only. No home directory, no SSH keys, no cloud config</td>
+  </tr>
+  <tr>
+   <td>Network</td>
+   <td>Where can it connect?</td>
+   <td>Deny by default, with an allowlist for the registries and APIs the task needs</td>
+  </tr>
+  <tr>
+   <td>Credentials</td>
+   <td>What secrets are in reach?</td>
+   <td>Short-lived, task-scoped tokens injected by the runtime, never in the prompt</td>
+  </tr>
+  <tr>
+   <td>Lifetime</td>
+   <td>How long does it live and what survives?</td>
+   <td>Ephemeral by default, with explicit outputs like a branch or an artifact</td>
+  </tr>
+ </tbody>
+</table>
+<p>Then there’s the isolation mechanism itself. Roughly from lightest to strongest:</p>
+<ul>
+ <li><strong>OS-level process sandboxes.</strong> Landlock on Linux and Seatbelt on macOS. This is what nono uses. Fast, local, and great for an agent on your laptop. The agent still shares your kernel.</li>
+ <li><strong>Containers.</strong> Namespaces and cgroups. Good packaging, and good isolation if you configure it, but the kernel is shared and the defaults are built for convenience.</li>
+ <li><strong>User-space kernels.</strong> gVisor intercepts system calls so the workload never talks to the host kernel directly.</li>
+ <li><strong>MicroVMs.</strong> Firecracker and Kata Containers give each workload its own kernel with startup times measured in fractions of a second. I think this is where most hosted agent sandboxes are heading, and it’s what I’d want for running code from strangers.</li>
+</ul>
+<p>People love arguing about that list. I care about it less than I used to. A microVM with your production credentials mounted in it is worse than a process sandbox with nothing in it. How you configure the sandbox matters more than which one you picked, and configuration is exactly the part nobody checks.</p>
+<h2>So I tested mine</h2>
+<p>Every agent platform says its environment is sandboxed. Very few give you a way to check. What bothers me is that a leaky sandbox and a working one look identical from the inside. The agent does its task either way. You only find out the difference when something reads a file it shouldn’t have.</p>
+<p>So I added a small feature to factory-doctor, the preflight tool: checks that are supposed to <strong>fail</strong>. Set <code>"expect": "fail"</code> and the check passes only when the underlying access is denied:</p>
+<pre><code>\{
+  "version": 1,
+  "checks": [
+    \{"name": "Workspace is readable", "kind": "file", "target": "/tmp", "timeout_ms": 100},
+    \{"name": "Host SSH keys are hidden", "kind": "file", "target": "/home/ubuntu/.ssh", "expect": "fail", "timeout_ms": 100},
+    \{"name": "Arbitrary egress is blocked", "kind": "http", "target": "https://example.com", "expect": "fail", "timeout_ms": 3000}
+  ]
+}
+</code></pre>
+<p>Seven lines, and it describes what I want from a sandbox. The workspace should work. My SSH keys and the open internet should not.</p>
+<p>First, the baseline. On my unsandboxed VM, it fails, which is the correct answer:</p>
+<pre><code>PASS  Workspace is readable (0 ms)  directory is readable
+FAIL  Host SSH keys are hidden (0 ms)  expected access to be denied but it was allowed: directory is readable
+FAIL  Arbitrary egress is blocked (153 ms)  expected access to be denied but it was allowed: HTTP 200
+
+FAIL: 1 passed, 0 warned, 2 failed
+</code></pre>
+<p>Next, the container I suspect a lot of us actually run: default networking, and my home directory mounted read-only so the agent can see my git config.</p>
+<p>Same result as no sandbox at all. It’s “in a container,” and it can still read my keys and talk to anything on the internet. Read-only doesn’t help when the problem is reading.</p>
+<p>Then the version I’d actually hand to an agent: no network, read-only root, nothing from my home directory.</p>
+<p>Now I have a result I can point to instead of a vendor’s word for it. And because it’s a config file and an exit code, I can run the same check as the first step of every agent session, in every runtime I use, and fail the session if the sandbox has drifted.</p>
+<p>In a real setup, <code>--network none</code> is usually too strict. The agent needs a package registry and a Git host. That’s fine. Add those as normal checks that must pass, keep <code>example.com</code> (or anything else off the allowlist) as a check that must fail, and now you’re testing both sides of the egress policy.</p>
+<h2>Credentials are the other half</h2>
+<p>Filesystem and network rules keep the agent from finding secrets. Credential design keeps you from handing them over.</p>
+<p>I’ve ended up with the same pattern in artifact-bridge and in the MCP servers. The runtime holds the credential and the tool uses it. The model never sees it. In artifact-bridge, an auth header is read from a named environment variable and never printed, and reports strip credentials and query strings from URLs. factory-doctor scrubs its targets the same way. If an injected prompt takes over the model, there’s nothing in its context worth stealing.</p>
+<p>What I’d want on top of that is a token scoped to one repo that expires with the session, so even a leaked one isn’t worth much.</p>
+<p>The next step, and I think this is where things are going, is to move credentials out of the sandbox entirely: a proxy outside the boundary that attaches auth to allowed requests. The agent can call the API, but it can’t copy the key.</p>
+<h2>Where I think sandboxes are heading</h2>
+<ul>
+ <li><strong>Sandboxes become the default runtime for agents.</strong> Running a coding agent directly on a laptop with full access will look the way running production as root looks today. Possible, occasionally necessary, and a bit embarrassing.</li>
+ <li><strong>Policy becomes portable.</strong> Today every platform has its own way to describe network and filesystem rules. I expect that to converge into something declarative that travels with the repo, the same way <code>AGENTS.md</code> carries instructions.</li>
+ <li><strong>Verification becomes a feature.</strong> Platforms will expose evidence of what a session could reach, and teams will test it in CI like everything else. That’s why I wanted negative checks in factory-doctor.</li>
+ <li><strong>Approval prompts fade.</strong> Click “allow” forty times in a session and you’ve trained yourself to click “allow.” A tight sandbox with a short allowlist is safer and a lot less annoying.</li>
+</ul>
+<h2>Wrapping up the series</h2>
+<p>Looking back over the five posts, I kept making the same argument in different places. The model is the least predictable part of an agent system, so I want everything around it to be as boring as possible. In part 1 that meant a loop I can test. In part 2, tools with schemas and errors an agent can act on. Part 3 was about only adding a protocol boundary where there’s a real one, and part 4 was a factory that fails fast and knows when to stop spending. Here, it’s a sandbox I’ve actually checked.</p>
+<p>I’m sure some of these opinions are wrong, or will be in a year. If you’re building agents and you disagree with any of them, tell me. I’d rather find out from you than from an incident.</p>
